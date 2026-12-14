@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -220,4 +221,77 @@ func Test_appsec_checkRequest_stripsHopByHopHeaders(t *testing.T) {
 
 	assert.Equal(t, "kept", received.Get("X-Keep-Me"), "ordinary headers must still be forwarded")
 	assert.Equal(t, "test-appsec", received.Get("X-Crowdsec-Appsec-User-Agent"))
+}
+
+// Test_appsec_checkRequest_bodyReadError verifies that an error reading the
+// request body is returned as a caddyhttp.HandlerError. A plain error leaves
+// {http.error.status_code} and {http.error.message} unset, so a handle_errors
+// route that responds with the status fails and the client gets a bare 500.
+func Test_appsec_checkRequest_bodyReadError(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	newContext := func(parent context.Context) context.Context {
+		ctx := newCaddyVarsContext(parent)
+		caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+		ctx, _ = httputils.EnsureIP(ctx)
+		return ctx
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tooLarge := caddyhttp.Error(http.StatusRequestEntityTooLarge, &http.MaxBytesError{Limit: 1})
+
+	tests := []struct {
+		name           string
+		ctx            context.Context
+		readErr        error
+		expectedStatus int
+		expectedErr    error
+	}{
+		{
+			name:           "truncated body",
+			ctx:            newContext(t.Context()),
+			readErr:        io.ErrUnexpectedEOF,
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    io.ErrUnexpectedEOF,
+		},
+		{
+			name:           "client went away",
+			ctx:            newContext(canceledCtx),
+			readErr:        io.ErrUnexpectedEOF,
+			expectedStatus: httputils.StatusClientClosedRequest,
+			expectedErr:    io.ErrUnexpectedEOF,
+		},
+		{
+			name:           "status of the body reader is kept",
+			ctx:            newContext(t.Context()),
+			readErr:        tooLarge,
+			expectedStatus: http.StatusRequestEntityTooLarge,
+			expectedErr:    tooLarge.Err,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the appsec component must not be called when the body can't be read")
+			}))
+			t.Cleanup(s.Close)
+
+			body := io.MultiReader(bytes.NewBufferString("partial"), iotest.ErrReader(tt.readErr))
+			r := httptest.NewRequestWithContext(tt.ctx, http.MethodPost, "/path", body)
+			r.ContentLength = 100 // more than the client sends
+
+			// fail open covers the AppSec component, not a client's broken body
+			a := newAppSec(s.URL, "test-apikey", 0, 2*time.Second, true, logger, &metrics.Provider{})
+			err := a.checkRequest(tt.ctx, r)
+
+			// Caddy finds the status with a type assertion, not errors.As, and
+			// ServeHTTP returns this error as is.
+			handlerErr, ok := err.(caddyhttp.HandlerError)
+			require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
+			assert.Equal(t, tt.expectedStatus, handlerErr.StatusCode)
+			assert.ErrorIs(t, err, tt.expectedErr)
+		})
+	}
 }
