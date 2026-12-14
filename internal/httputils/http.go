@@ -48,6 +48,29 @@ func SetBlockVars(ctx context.Context, module, remediation, origin, duration str
 	caddyhttp.SetVar(ctx, DurationVarKey, duration)
 }
 
+// StatusClientClosedRequest is the non-standard status code Caddy's
+// reverse_proxy reports when the client went away before it was served.
+const StatusClientClosedRequest = 499
+
+// BodyReadError turns an error reading a request body into a
+// [caddyhttp.HandlerError], so that Caddy responds with a status code and
+// sets {http.error.status_code} and {http.error.message} for handle_errors
+// and the access log; a plain error leaves both empty. An error that already
+// is a [caddyhttp.HandlerError], such as the 413 of Caddy's request_body
+// handler, keeps its status. If the client went away, which net/http signals
+// for HTTP/1 by canceling the request context when a read from the
+// connection fails (closed, or a read timeout), the status is 499, as in
+// Caddy's reverse_proxy. Any other read error, such as a malformed chunked
+// body, is a 400.
+func BodyReadError(ctx context.Context, err error) error {
+	statusCode := http.StatusBadRequest
+	if errors.Is(ctx.Err(), context.Canceled) {
+		statusCode = StatusClientClosedRequest
+	}
+
+	return caddyhttp.Error(statusCode, err)
+}
+
 // determineIPFromRequest returns the IP of the client based on the value that
 // Caddy extracts from the original request and stores in the request context.
 // Support for setting the real client IP in case a proxy sits in front of
