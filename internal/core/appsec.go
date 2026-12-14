@@ -102,7 +102,7 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 
 		data, err := io.ReadAll(bodyReader)
 		if err != nil {
-			return err
+			return httputils.BodyReadError(ctx, fmt.Errorf("reading request body for AppSec: %w", err))
 		}
 
 		method = http.MethodPost
