@@ -8,7 +8,7 @@ require (
 	github.com/crowdsecurity/go-cs-lib v0.0.25
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
-	github.com/hslatman/ipstore v0.5.0
+	github.com/hslatman/ipstore v0.6.0
 	github.com/jarcoal/httpmock v1.4.2
 	github.com/mholt/caddy-l4 v0.1.2
 	github.com/prometheus/client_golang v1.25.0
@@ -72,7 +72,7 @@ require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
-	github.com/gaissmai/bart v0.28.0 // indirect
+	github.com/gaissmai/bart v0.31.2 // indirect
 	github.com/go-jose/go-jose/v3 v3.0.5 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.5 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
