@@ -140,7 +140,9 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		}
 	}
 	req.Header.Set("X-Crowdsec-Appsec-Ip", originalIP.String())
-	req.Header.Set("X-Crowdsec-Appsec-Uri", r.URL.String())
+	// only the origin-form (path and query) is forwarded; absolute-form request
+	// targets result in a URI with a scheme, which CrowdSec (1.8.3+) rejects.
+	req.Header.Set("X-Crowdsec-Appsec-Uri", r.URL.RequestURI())
 	req.Header.Set("X-Crowdsec-Appsec-Host", r.Host)
 	req.Header.Set("X-Crowdsec-Appsec-Verb", r.Method)
 	req.Header.Set("X-Crowdsec-Appsec-Api-Key", a.apiKey)
