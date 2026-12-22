@@ -221,3 +221,46 @@ func Test_appsec_checkRequest_stripsHopByHopHeaders(t *testing.T) {
 	assert.Equal(t, "kept", received.Get("X-Keep-Me"), "ordinary headers must still be forwarded")
 	assert.Equal(t, "test-appsec", received.Get("X-Crowdsec-Appsec-User-Agent"))
 }
+
+// CrowdSec (1.8.3+) blocks requests for which X-Crowdsec-Appsec-Uri contains a
+// scheme, so absolute-form request targets must be forwarded in origin-form.
+func Test_appsec_checkRequest_forwardsOriginFormURI(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+	ctx, _ = httputils.EnsureIP(ctx)
+
+	tests := []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{"origin-form", "/path", "/path"},
+		{"origin-form with query", "/path?a=1&b=2", "/path?a=1&b=2"},
+		{"origin-form with escaped path", "/a%2Fb/%2e%2e", "/a%2Fb/%2e%2e"},
+		{"absolute-form without path", "http://www.example.com", "/"},
+		{"absolute-form with path", "http://www.example.com/app/rest/rpc2", "/app/rest/rpc2"},
+		{"absolute-form with query", "https://www.example.com/path?a=1", "/path?a=1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, http.NoBody)
+			r.Header.Set("User-Agent", "test-appsec")
+
+			var received string
+			h := http.NewServeMux()
+			h.HandleFunc("/", func(_ http.ResponseWriter, req *http.Request) {
+				received = req.Header.Get("X-Crowdsec-Appsec-Uri")
+			})
+
+			s := httptest.NewServer(h)
+			t.Cleanup(s.Close)
+
+			a := newAppSec(s.URL, "test-apikey", 0, 2*time.Second, false, logger, &metrics.Provider{})
+			require.NoError(t, a.checkRequest(ctx, r))
+
+			assert.Equal(t, tt.want, received)
+		})
+	}
+}
