@@ -1,0 +1,109 @@
+name: Compatibility
+
+# Builds Caddy with the bouncer alongside popular plugins that share (heavy)
+# dependencies with it. Go's minimal version selection forces the highest
+# required version of a shared dependency onto every module in a build, so a
+# dependency bump here can break compilation of other plugins in a custom
+# Caddy build. The weekly run catches the opposite: plugin updates that no
+# longer work with our dependency versions.
+#
+# Each plugin is built with the bouncer in isolation, so that a failure points
+# at a single plugin. The combined build resembles a real-world custom build,
+# but can also fail because of conflicts between the other plugins, so it is
+# allowed to fail.
+#
+# The latest versions of the plugins are used, so failures can be caused by
+# upstream changes unrelated to a PR. This check is not meant to be required.
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/compat.yml'
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  xcaddy:
+    name: xcaddy build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.allow-failure }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: caddy-l4
+            plugins: github.com/mholt/caddy-l4
+            allow-failure: false
+          - name: transform-encoder
+            plugins: github.com/caddyserver/transform-encoder
+            allow-failure: false
+          # Known incompatibility: github.com/crowdsecurity/crowdsec requires
+          # github.com/kaptinlin/jsonschema v0.7.x, but github.com/corazawaf/coraza/v3
+          # (up to at least v3.9.0) uses an API that was removed after v0.4.x.
+          - name: coraza-caddy
+            plugins: github.com/corazawaf/coraza-caddy/v2
+            allow-failure: true
+          - name: cloudflare
+            plugins: github.com/caddy-dns/cloudflare
+            allow-failure: false
+          - name: caddy-tailscale
+            plugins: github.com/tailscale/caddy-tailscale
+            allow-failure: false
+          - name: caddy-defender
+            plugins: pkg.jsn.cam/caddy-defender
+            allow-failure: false
+          # Excludes coraza-caddy until the incompatibility above is resolved.
+          - name: combined
+            plugins: >-
+              github.com/mholt/caddy-l4
+              github.com/caddyserver/transform-encoder
+              github.com/caddy-dns/cloudflare
+              github.com/tailscale/caddy-tailscale
+              pkg.jsn.cam/caddy-defender
+            allow-failure: true
+
+    env:
+      PLUGINS: ${{ matrix.plugins }}
+
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install xcaddy
+        run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
+
+      - name: Build Caddy with plugins
+        env:
+          # Plugins may require a newer Go version than the one installed. This
+          # is set on the step, because actions/setup-go exports GOTOOLCHAIN=local
+          # through GITHUB_ENV, which takes precedence over job-level env.
+          GOTOOLCHAIN: auto
+        run: |
+          args=(--with github.com/hslatman/caddy-crowdsec-bouncer=.)
+          for plugin in ${PLUGINS}; do
+            args+=(--with "${plugin}")
+          done
+          xcaddy build --output "${RUNNER_TEMP}/caddy" "${args[@]}"
+
+      - name: Check modules
+        run: |
+          "${RUNNER_TEMP}/caddy" version
+          modules="$("${RUNNER_TEMP}/caddy" list-modules --packages)"
+          for pkg in github.com/hslatman/caddy-crowdsec-bouncer ${PLUGINS}; do
+            if ! grep -qF " ${pkg}" <<< "${modules}"; then
+              echo "::error::no modules found for ${pkg}"
+              exit 1
+            fi
+          done
