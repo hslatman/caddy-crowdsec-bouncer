@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,7 +320,7 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 		{
 			name: "challenge framing headers are dropped",
 			response: `{"action":"challenge","http_status":200,"user_body_content":"x",
-				"user_headers":{"Content-Type":["text/html"],"content-length":["42"],"Transfer-Encoding":["chunked"],"Connection":["close"]}}`,
+				"user_headers":{"Content-Type":["text/html"],"content-length":["42"],"Transfer-Encoding":["chunked"],"Connection":["close, X-Remove"],"x-remove":["private"]}}`,
 			expectedAction: "challenge",
 			expectedStatus: http.StatusOK,
 			expectedChallenge: &Challenge{
@@ -338,6 +339,29 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 				Headers:    http.Header{},
 				Body:       "x",
 			},
+		},
+		{
+			name:           "empty forbidden response",
+			expectedAction: "ban",
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "malformed forbidden response",
+			response:       `{"action":"challenge"`,
+			expectedAction: "ban",
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "invalid challenge status",
+			response:       `{"action":"challenge","http_status":1000,"user_body_content":"x"}`,
+			expectedAction: "ban",
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "challenge status forbids a body",
+			response:       `{"action":"challenge","http_status":204,"user_body_content":"x"}`,
+			expectedAction: "ban",
+			expectedStatus: http.StatusForbidden,
 		},
 		{
 			name:           "challenge without content falls back to ban",
@@ -373,6 +397,93 @@ func Test_appsec_checkRequest_challenge(t *testing.T) {
 			assert.Equal(t, tt.expectedAction, appsecErr.Action)
 			assert.Equal(t, tt.expectedStatus, appsecErr.StatusCode)
 			assert.Equal(t, tt.expectedChallenge, appsecErr.Challenge)
+		})
+	}
+}
+
+func TestAppSecLeavesUnknownLengthStreamsForTheOrigin(t *testing.T) {
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
+	ctx, _ = httputils.EnsureIP(ctx)
+	var checks atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		checks.Add(1)
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, http.MethodPost, r.Header.Get("X-Crowdsec-Appsec-Verb"))
+		assert.Equal(t, int64(0), r.ContentLength)
+	}))
+	t.Cleanup(server.Close)
+
+	a := newAppSec(server.URL, "key", 5, time.Second, false, zaptest.NewLogger(t), &metrics.Provider{})
+	stream := bytes.NewBufferString("streaming request")
+	r := httptest.NewRequest(http.MethodPost, "/stream", stream)
+	r.ProtoMajor = 2
+	r.ContentLength = -1
+	require.NoError(t, a.checkRequest(ctx, r))
+	assert.Equal(t, int32(1), checks.Load(), "AppSec must still check the request headers")
+	assert.Equal(t, "streaming request", stream.String(), "AppSec must not read the open stream")
+}
+
+func TestAppSecSubmissionLimit(t *testing.T) {
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
+	ctx, _ = httputils.EnsureIP(ctx)
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("oversized challenge submission reached AppSec")
+	}))
+	t.Cleanup(server.Close)
+
+	for _, tt := range []struct {
+		name          string
+		limit         int
+		size          int
+		protoMajor    int
+		contentLength int64
+	}{
+		{name: "HTTP/1.1 with declared length", limit: 5, size: 6, protoMajor: 1, contentLength: 6},
+		{name: "HTTP/2 without length", limit: 5, size: 6, protoMajor: 2, contentLength: -1},
+		{name: "HTTP/2 without length exceeds default limit", limit: 0, size: (10 << 20) + 1, protoMajor: 2, contentLength: -1},
+		{name: "HTTP/3 without length", limit: 5, size: 6, protoMajor: 3, contentLength: -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newAppSec(server.URL, "key", tt.limit, time.Second, true, zaptest.NewLogger(t), &metrics.Provider{})
+			r := httptest.NewRequest(http.MethodPost, "/crowdsec-internal/challenge/submit?test=1", bytes.NewReader(make([]byte, tt.size)))
+			r.ProtoMajor = tt.protoMajor
+			r.ContentLength = tt.contentLength
+			var blocked *AppSecError
+			require.ErrorAs(t, a.checkRequest(ctx, r), &blocked)
+			assert.Equal(t, http.StatusRequestEntityTooLarge, blocked.StatusCode)
+			assert.Equal(t, "ban", blocked.Action)
+		})
+	}
+}
+
+func TestAppSecUnexpectedStatusRespectsFailOpen(t *testing.T) {
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "192.0.2.1")
+	ctx, _ = httputils.EnsureIP(ctx)
+
+	for _, status := range []int{http.StatusNotFound, http.StatusServiceUnavailable, http.StatusFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/other" {
+					t.Error("AppSec redirects must not be followed")
+					return
+				}
+				w.Header().Set("Location", "/other")
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(server.Close)
+
+			for _, failOpen := range []bool{false, true} {
+				a := newAppSec(server.URL, "key", 0, time.Second, failOpen, zaptest.NewLogger(t), &metrics.Provider{})
+				err := a.checkRequest(ctx, httptest.NewRequest(http.MethodGet, "/", nil))
+				if failOpen {
+					assert.NoError(t, err)
+				} else {
+					assert.Error(t, err)
+				}
+			}
 		})
 	}
 }
