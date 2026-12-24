@@ -98,11 +98,14 @@ type CrowdSec struct {
 	// acceptable request latency.
 	AppSecTimeout caddy.Duration `json:"appsec_timeout,omitempty"`
 	// AppSecFailOpen indicates whether requests should be allowed
-	// through when the AppSec component is unavailable, times out, or
-	// fails (a 401 or 500 response). When false (the default), such
-	// requests fail with a Caddy error with status 500 that handle_errors
-	// routes can respond to. A block (403) is always enforced, also when
-	// its response can't be parsed.
+	// through when the AppSec component can't decide on them: it's
+	// unreachable, times out, or responds with an error instead of a
+	// decision (such as a 401, a 500, or a 404 for a wrong path). When
+	// false (the default), such requests fail with a Caddy error that
+	// handle_errors routes can respond to: 503 when the AppSec component
+	// is temporarily unavailable (unreachable, timed out, or a 502, 503
+	// or 504), 500 otherwise. A block is always enforced, also when its
+	// response can't be parsed.
 	AppSecFailOpen *bool `json:"appsec_fail_open,omitempty"`
 	// LAPITimeout is the maximum time to wait for a response from the
 	// CrowdSec Local API. Defaults to 10s. It applies to delta decision

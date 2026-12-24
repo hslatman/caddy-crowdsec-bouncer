@@ -393,11 +393,17 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		expectedStatus int
 		expectedErr    string
 	}{
-		{"unavailable", unreachable.URL, http.StatusInternalServerError, "appsec component unavailable"},
-		{"timeout", hanging.URL, http.StatusInternalServerError, "appsec component unavailable"},
+		{"unavailable", unreachable.URL, http.StatusServiceUnavailable, "appsec component unavailable"},
+		{"timeout", hanging.URL, http.StatusServiceUnavailable, "appsec component timed out"},
 		{"invalid URL", "http://[::1", http.StatusInternalServerError, "invalid appsec component URL"},
 		{"not authenticated", respondWith(http.StatusUnauthorized, ""), http.StatusInternalServerError, "appsec component not authenticated: 401 Unauthorized"},
 		{"internal error", respondWith(http.StatusInternalServerError, ""), http.StatusInternalServerError, "appsec component internal error: 500 Internal Server Error"},
+		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), http.StatusInternalServerError, "appsec component returned unexpected status: 404 Not Found"},
+		{"unexpected status", respondWith(http.StatusTooManyRequests, ""), http.StatusInternalServerError, "appsec component returned unexpected status: 429 Too Many Requests"},
+		{"unexpected status with invalid response", respondWith(http.StatusTeapot, "not json"), http.StatusInternalServerError, "appsec component returned unexpected status: 418 I'm a teapot"},
+		{"proxy bad gateway", respondWith(http.StatusBadGateway, "<html>bad gateway</html>"), http.StatusServiceUnavailable, "appsec component returned unexpected status: 502 Bad Gateway"},
+		{"proxy unavailable", respondWith(http.StatusServiceUnavailable, ""), http.StatusServiceUnavailable, "appsec component returned unexpected status: 503 Service Unavailable"},
+		{"proxy timeout", respondWith(http.StatusGatewayTimeout, ""), http.StatusServiceUnavailable, "appsec component returned unexpected status: 504 Gateway Timeout"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -470,6 +476,63 @@ func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
 				require.ErrorAs(t, err, &appSecErr)
 				assert.Equal(t, "ban", appSecErr.Action)
 				assert.Equal(t, http.StatusForbidden, appSecErr.StatusCode)
+			})
+		}
+	}
+}
+
+// Test_appsec_checkRequest_customStatus verifies that the decision in the
+// response body is followed when the AppSec component responds with a status
+// other than 200 or 403, as it does with a custom passed_http_code or
+// blocked_http_code, also with fail open enabled.
+func Test_appsec_checkRequest_customStatus(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+	ctx, _ = httputils.EnsureIP(ctx)
+
+	respondWith := func(statusCode int, body string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(statusCode)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+
+	tests := []struct {
+		name           string
+		apiURL         string
+		expectedAction string // empty when the request is allowed
+		expectedStatus int
+	}{
+		{"custom blocked code", respondWith(http.StatusTeapot, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
+		{"custom blocked code with captcha", respondWith(http.StatusNotAcceptable, `{"action":"captcha","http_status":401}`), "captcha", http.StatusUnauthorized},
+		{"custom passed code", respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), "", 0},
+		{"custom passed code without body", respondWith(http.StatusNoContent, `{"action":"allow","http_status":200}`), "", 0},
+		{"allow with unexpected status", respondWith(http.StatusTeapot, `{"action":"allow","http_status":200}`), "", 0},
+		{"custom blocked code 401", respondWith(http.StatusUnauthorized, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
+		{"custom blocked code 500", respondWith(http.StatusInternalServerError, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
+		{"custom blocked code 503", respondWith(http.StatusServiceUnavailable, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		for _, failOpen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fail open %t", tt.name, failOpen), func(t *testing.T) {
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+
+				a := newAppSec(tt.apiURL, "test-apikey", 0, 2*time.Second, failOpen, logger, &metrics.Provider{})
+				err := a.checkRequest(ctx, r)
+
+				if tt.expectedAction == "" {
+					assert.NoError(t, err)
+					return
+				}
+
+				var appSecErr *AppSecError
+				require.ErrorAs(t, err, &appSecErr)
+				assert.Equal(t, tt.expectedAction, appSecErr.Action)
+				assert.Equal(t, tt.expectedStatus, appSecErr.StatusCode)
 			})
 		}
 	}

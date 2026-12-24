@@ -122,7 +122,8 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	if err != nil {
 		// the error contains the AppSec URL, so it's only logged
 		a.logger.Error("invalid appsec component URL", zap.Error(err), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(errors.New("invalid appsec component URL"))
+		// a problem with the bouncer's configuration, not the AppSec component
+		return a.failOpenOrErr(http.StatusInternalServerError, errors.New("invalid appsec component URL"))
 	}
 
 	// tokens named in the Connection header are themselves hop-by-hop and must
@@ -180,44 +181,85 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		a.metricsProvider.IncrementTotalAppSecErrors()
 		a.logger.Error("appsec component unavailable", zap.Error(err), zap.String("appsec_url", a.apiURL))
 
-		// the error contains the AppSec URL, which must not end up in
-		// {http.error.message}; it's logged above instead.
-		return a.failOpenOrErr(errors.New("appsec component unavailable"))
+		// The error contains the AppSec URL, which must not end up in
+		// {http.error.message}; it's logged above instead. Both are a 503, but
+		// the messages tell them apart.
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return a.failOpenOrErr(http.StatusServiceUnavailable, errors.New("appsec component timed out"))
+		}
+		return a.failOpenOrErr(http.StatusServiceUnavailable, errors.New("appsec component unavailable"))
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
 	switch resp.StatusCode {
-	case 200:
+	case http.StatusOK:
 		return nil
-	case 401:
-		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(fmt.Errorf("appsec component not authenticated: %s", resp.Status))
-	case 403:
-		var r appsecResponse
-		responseBody, err := io.ReadAll(resp.Body)
-		if err == nil {
-			err = json.Unmarshal(responseBody, &r)
-		}
+	case http.StatusForbidden:
+		r, err := readAppSecResponse(resp)
 		if err != nil {
 			// The AppSec component responds with 403 (its default blocked_http_code)
 			// when the request has to be blocked; only the details are missing, so
 			// the request is banned with the default status. Fail open doesn't apply:
 			// it covers an AppSec component that can't be used, not a block.
+			a.metricsProvider.IncrementTotalAppSecErrors()
 			a.logger.Error("failed parsing appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
 			return &AppSecError{Err: errors.New("appsec rule triggered"), Action: "ban", Duration: "", StatusCode: http.StatusForbidden}
 		}
 
 		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
-	case 404:
-		a.logger.Error("appsec component endpoint not found", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return nil
-	case 500:
-		a.logger.Error("appsec component internal error", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(fmt.Errorf("appsec component internal error: %s", resp.Status))
-	default:
-		a.logger.Error("appsec component returned unsupported status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+	}
+
+	// The AppSec component sends its decision with any status, so that a custom
+	// passed_http_code or blocked_http_code is honored, also when it's a status
+	// the AppSec component uses for its own errors, such as 401 or 500. Those
+	// errors come without a body.
+	if r, err := readAppSecResponse(resp); err == nil && r.Action != "" {
+		if r.Action == "allow" {
+			return nil
+		}
+
+		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
+	}
+
+	// a custom passed_http_code that can't have a body, such as 204
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
+
+	// Without a decision, the request wasn't checked.
+	a.metricsProvider.IncrementTotalAppSecErrors()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component not authenticated: %s", resp.Status))
+	case http.StatusInternalServerError:
+		a.logger.Error("appsec component internal error", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component internal error: %s", resp.Status))
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		// such as from a proxy in front of the AppSec component, which means it's
+		// temporarily unavailable
+		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusServiceUnavailable, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
+	default:
+		// such as the 404 for a wrong path in appsec_url, which means the bouncer
+		// is misconfigured
+		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
+	}
+}
+
+// readAppSecResponse reads the decision the AppSec component sends in its
+// response body.
+func readAppSecResponse(resp *http.Response) (appsecResponse, error) {
+	var r appsecResponse
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return r, err
+	}
+
+	err = json.Unmarshal(responseBody, &r)
+	return r, err
 }
 
 // isBodyUnreadable reports whether the request body cannot be buffered before
@@ -233,16 +275,21 @@ func isBodyUnreadable(httpReq *http.Request) bool {
 	return httpReq.Body != nil && httpReq.Body != http.NoBody && httpReq.ProtoMajor >= 2 && httpReq.ContentLength < 0
 }
 
-func (a *appsec) failOpenOrErr(err error) error {
+// failOpenOrErr returns nil when fail open is enabled, and a
+// [caddyhttp.HandlerError] with statusCode otherwise. Caddy sets
+// {http.error.status_code} and {http.error.message} only for a HandlerError;
+// a plain error leaves both empty, so a handle_errors route that responds with
+// the status fails. The AppSec component is a dependency of the bouncer, not
+// an upstream it proxies to, so an AppSec component that is temporarily
+// unavailable (unreachable, timed out, or a 502, 503 or 504) is a 503, and one
+// that fails otherwise (wrong API key, internal error, unexpected status) or a
+// misconfigured bouncer is a 500.
+func (a *appsec) failOpenOrErr(statusCode int, err error) error {
 	if a.failOpen {
 		return nil
 	}
 
-	// Caddy sets {http.error.status_code} and {http.error.message} only for a
-	// HandlerError; a plain error leaves both empty, so a handle_errors route
-	// that responds with the status fails. An error that already is a
-	// HandlerError keeps its status.
-	return caddyhttp.Error(http.StatusInternalServerError, err)
+	return caddyhttp.Error(statusCode, err)
 }
 
 // statusClientClosedRequest is the non-standard status code Caddy's

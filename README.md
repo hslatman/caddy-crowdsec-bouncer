@@ -107,7 +107,7 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `appsec_url`            | The URL of the CrowdSec AppSec component.                                                                                                                           | `<empty>` *(disabled)*   |
 | `appsec_max_body_bytes` | Maximum request body size sent to AppSec.                                                                                                                           | `0` *(full request)*     |
 | `appsec_timeout`        | Maximum time for request to AppSec component.                                                                                                                       | `2s`                     |
-| `appsec_fail_open`      | Allow requests when the AppSec component is unreachable, times out, or fails (401, 500). Otherwise they fail with a Caddy error (500). Blocks are always enforced.  | `false`                  |
+| `appsec_fail_open`      | Allow requests when the AppSec component is unreachable, times out, or errors (401, 404, 500, ...). Otherwise a Caddy error (503, 500). Blocks are always enforced. | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
 
 #### Variables

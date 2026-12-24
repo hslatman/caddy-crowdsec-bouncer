@@ -175,8 +175,8 @@ func TestAppSecUnreadableBodyHasStatus(t *testing.T) {
 // reached at all.
 //
 // Note the failure mode when fail-open is off: checkRequest returns a Caddy
-// error with status 500 rather than an AppSecError, so the handler hands it to
-// Caddy and the client sees 500 rather than a 403 block.
+// error with status 503 rather than an AppSecError, so the handler hands it to
+// Caddy and the client sees 503 rather than a 403 block.
 func TestAppSecFailOpen(t *testing.T) {
 	container := sharedCrowdSec(t)
 	unreachable := "http://" + testutils.FreeAddr(t)
@@ -197,7 +197,7 @@ func TestAppSecFailOpen(t *testing.T) {
 			withAppSec(unreachable), withAppSecFailOpen(false), withAppSecTimeout("1s")))
 
 		resp, _ := h.Get(t, "/", testutils.NextTestIP(t))
-		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode,
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode,
 			"an unreachable AppSec component surfaces as a Caddy error, not a block")
 	})
 
@@ -210,8 +210,8 @@ func TestAppSecFailOpen(t *testing.T) {
 			withErrorPage("{http.error.status_code}|{http.error.message}")))
 
 		resp, body := h.Get(t, "/", testutils.NextTestIP(t))
-		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-		assert.Equal(t, "500|appsec component unavailable", body,
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+		assert.Equal(t, "503|appsec component unavailable", body,
 			"the error route should see the status and message, without the AppSec address")
 	})
 }
