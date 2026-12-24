@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -262,5 +266,190 @@ func Test_appsec_checkRequest_forwardsOriginFormURI(t *testing.T) {
 
 			assert.Equal(t, tt.want, received)
 		})
+	}
+}
+
+// Test_appsec_checkRequest_bodyReadError verifies that an error reading the
+// request body is returned as a caddyhttp.HandlerError. A plain error leaves
+// {http.error.status_code} and {http.error.message} unset, so a handle_errors
+// route that responds with the status fails and the client gets a bare 500.
+func Test_appsec_checkRequest_bodyReadError(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	newContext := func(parent context.Context) context.Context {
+		ctx := newCaddyVarsContext(parent)
+		caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+		ctx, _ = httputils.EnsureIP(ctx)
+		return ctx
+	}
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tooLarge := caddyhttp.Error(http.StatusRequestEntityTooLarge, &http.MaxBytesError{Limit: 1})
+
+	tests := []struct {
+		name           string
+		ctx            context.Context
+		readErr        error
+		expectedStatus int
+		expectedErr    error
+	}{
+		{
+			name:           "truncated body",
+			ctx:            newContext(t.Context()),
+			readErr:        io.ErrUnexpectedEOF,
+			expectedStatus: http.StatusBadRequest,
+			expectedErr:    io.ErrUnexpectedEOF,
+		},
+		{
+			name:           "client went away",
+			ctx:            newContext(canceledCtx),
+			readErr:        io.ErrUnexpectedEOF,
+			expectedStatus: statusClientClosedRequest,
+			expectedErr:    io.ErrUnexpectedEOF,
+		},
+		{
+			// net/http cancels the request context on a read timeout too
+			name:           "read timeout",
+			ctx:            newContext(canceledCtx),
+			readErr:        &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded},
+			expectedStatus: http.StatusRequestTimeout,
+			expectedErr:    os.ErrDeadlineExceeded,
+		},
+		{
+			name:           "status of the body reader is kept",
+			ctx:            newContext(t.Context()),
+			readErr:        tooLarge,
+			expectedStatus: http.StatusRequestEntityTooLarge,
+			expectedErr:    tooLarge.Err,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the appsec component must not be called when the body can't be read")
+			}))
+			t.Cleanup(s.Close)
+
+			body := io.MultiReader(bytes.NewBufferString("partial"), iotest.ErrReader(tt.readErr))
+			r := httptest.NewRequestWithContext(tt.ctx, http.MethodPost, "/path", body)
+			r.ContentLength = 100 // more than the client sends
+
+			// fail open covers the AppSec component, not a client's broken body
+			a := newAppSec(s.URL, "test-apikey", 0, 2*time.Second, true, logger, &metrics.Provider{})
+			err := a.checkRequest(tt.ctx, r)
+
+			// Caddy finds the status with a type assertion, not errors.As, and
+			// ServeHTTP returns this error as is.
+			handlerErr, ok := err.(caddyhttp.HandlerError)
+			require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
+			assert.Equal(t, tt.expectedStatus, handlerErr.StatusCode)
+			assert.ErrorIs(t, err, tt.expectedErr)
+
+			// the body must be reset, with the part that was read
+			data, err := io.ReadAll(r.Body)
+			assert.Equal(t, "partial", string(data), "the body must start with the part that was read")
+			assert.ErrorIs(t, err, tt.expectedErr, "the body must still fail where it did")
+		})
+	}
+}
+
+// Test_appsec_checkRequest_failClosedHandlerError verifies that, with fail open
+// disabled, an AppSec component that can't be used results in a
+// caddyhttp.HandlerError. A plain error leaves {http.error.status_code} and
+// {http.error.message} unset, so a handle_errors route can't respond with the
+// status.
+func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+	ctx, _ = httputils.EnsureIP(ctx)
+
+	respondWith := func(statusCode int, body string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(statusCode)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+
+	// declares a longer body than it sends, so reading the response fails
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"action":`)
+	}))
+	t.Cleanup(truncated.Close)
+
+	unreachable := httptest.NewServer(http.NotFoundHandler())
+	unreachable.Close()
+
+	// hangs until the AppSec client gives up after timeout
+	hanging := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hanging.Close)
+	timeout := 500 * time.Millisecond
+
+	tests := []struct {
+		name           string
+		apiURL         string
+		expectedStatus int
+		expectedErr    string
+	}{
+		{"unavailable", unreachable.URL, http.StatusInternalServerError, "appsec component unavailable"},
+		{"timeout", hanging.URL, http.StatusInternalServerError, "appsec component unavailable"},
+		{"invalid URL", "http://[::1", http.StatusInternalServerError, "invalid appsec component URL"},
+		{"not authenticated", respondWith(http.StatusUnauthorized, ""), http.StatusInternalServerError, "appsec component not authenticated: 401 Unauthorized"},
+		{"internal error", respondWith(http.StatusInternalServerError, ""), http.StatusInternalServerError, "appsec component internal error: 500 Internal Server Error"},
+		{"block with invalid response", respondWith(http.StatusForbidden, "not json"), http.StatusBadGateway, "invalid appsec component response"},
+		{"block with truncated response", truncated.URL, http.StatusBadGateway, "invalid appsec component response"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+
+			a := newAppSec(tt.apiURL, "test-apikey", 0, timeout, false, logger, &metrics.Provider{})
+			err := a.checkRequest(ctx, r)
+
+			// Caddy finds the status with a type assertion, not errors.As, and
+			// ServeHTTP returns this error as is.
+			handlerErr, ok := err.(caddyhttp.HandlerError)
+			require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
+			assert.Equal(t, tt.expectedStatus, handlerErr.StatusCode)
+			assert.ErrorContains(t, err, tt.expectedErr)
+			assert.NotContains(t, err.Error(), strings.TrimPrefix(tt.apiURL, "http://"),
+				"the AppSec address must not be exposed through the error")
+
+			a = newAppSec(tt.apiURL, "test-apikey", 0, timeout, true, logger, &metrics.Provider{})
+			assert.NoError(t, a.checkRequest(ctx, r), "fail open must let the request through")
+		})
+	}
+}
+
+// Test_appsec_checkRequest_missingIP verifies that a request without the
+// client IP in its context results in a caddyhttp.HandlerError, also with fail
+// open enabled: that covers the AppSec component, not the bouncer itself.
+func Test_appsec_checkRequest_missingIP(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the appsec component must not be called without a client IP")
+	}))
+	t.Cleanup(s.Close)
+
+	for _, failOpen := range []bool{false, true} {
+		ctx := newCaddyVarsContext(t.Context())
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+
+		a := newAppSec(s.URL, "test-apikey", 0, 2*time.Second, failOpen, logger, &metrics.Provider{})
+		err := a.checkRequest(ctx, r)
+
+		handlerErr, ok := err.(caddyhttp.HandlerError)
+		require.Truef(t, ok, "expected a caddyhttp.HandlerError with fail open %t, got %T: %v", failOpen, err, err)
+		assert.Equal(t, http.StatusInternalServerError, handlerErr.StatusCode)
 	}
 }

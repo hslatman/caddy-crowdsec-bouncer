@@ -9,9 +9,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 
 	"github.com/hslatman/caddy-crowdsec-bouncer/internal/httputils"
@@ -83,7 +85,8 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 
 	originalIP, ok := httputils.FromContext(ctx)
 	if !ok {
-		return errors.New("could not retrieve netip.Addr from context")
+		// not a problem with the AppSec component, so fail open doesn't apply
+		return caddyhttp.Error(http.StatusInternalServerError, errors.New("could not retrieve netip.Addr from context"))
 	}
 
 	var method = http.MethodGet
@@ -100,21 +103,26 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		}
 
 		data, err := io.ReadAll(bodyReader)
+
+		// reset the original request body: buffered prefix + unread remainder.
+		// This is also done when reading failed, so that the body is unchanged
+		// for whatever handles the request after the error.
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), r.Body))
+
 		if err != nil {
-			return err
+			return bodyReadError(ctx, fmt.Errorf("reading request body for AppSec: %w", err))
 		}
 
 		method = http.MethodPost
 		body = io.NopCloser(bytes.NewReader(data))
 		contentLength = len(data)
-
-		// reset the original request body: buffered prefix + unread remainder
-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), r.Body))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, a.apiURL, body)
 	if err != nil {
-		return err
+		// the error contains the AppSec URL, so it's only logged
+		a.logger.Error("invalid appsec component URL", zap.Error(err), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(errors.New("invalid appsec component URL"))
 	}
 
 	// tokens named in the Connection header are themselves hop-by-hop and must
@@ -168,7 +176,10 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 
 		a.metricsProvider.IncrementTotalAppSecErrors()
 		a.logger.Error("appsec component unavailable", zap.Error(err), zap.String("appsec_url", a.apiURL))
-		return a.failOpenOrErr(err)
+
+		// the error contains the AppSec URL, which must not end up in
+		// {http.error.message}; it's logged above instead.
+		return a.failOpenOrErr(errors.New("appsec component unavailable"))
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
@@ -179,14 +190,15 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(fmt.Errorf("appsec component not authenticated: %s", resp.Status))
 	case 403:
-		responseBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return err
-		}
-
 		var r appsecResponse
-		if err := json.Unmarshal(responseBody, &r); err != nil {
-			return err
+		responseBody, err := io.ReadAll(resp.Body)
+		if err == nil {
+			err = json.Unmarshal(responseBody, &r)
+		}
+		if err != nil {
+			// a read error can contain the AppSec address, so it's only logged
+			a.logger.Error("failed parsing appsec component response", zap.Error(err), zap.String("appsec_url", a.apiURL))
+			return a.failOpenOrErr(caddyhttp.Error(http.StatusBadGateway, errors.New("invalid appsec component response")))
 		}
 
 		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
@@ -220,7 +232,39 @@ func (a *appsec) failOpenOrErr(err error) error {
 		return nil
 	}
 
-	return err
+	// Caddy sets {http.error.status_code} and {http.error.message} only for a
+	// HandlerError; a plain error leaves both empty, so a handle_errors route
+	// that responds with the status fails. An error that already is a
+	// HandlerError keeps its status.
+	return caddyhttp.Error(http.StatusInternalServerError, err)
+}
+
+// statusClientClosedRequest is the non-standard status code Caddy's
+// reverse_proxy reports when the client went away before it was served.
+const statusClientClosedRequest = 499
+
+// bodyReadError turns an error reading a request body into a
+// [caddyhttp.HandlerError], so that Caddy responds with a status code and
+// sets {http.error.status_code} and {http.error.message} for handle_errors
+// and the access log; a plain error leaves both empty. An error that already
+// is a [caddyhttp.HandlerError], such as the 413 of Caddy's request_body
+// handler, keeps its status. A read timeout, such as Caddy's read_body
+// timeout, is a 408; the client is still connected and sees it. If the client
+// went away, which net/http signals by canceling the request context, the
+// status is 499, as in Caddy's reverse_proxy. For HTTP/1, net/http cancels
+// the context on a read timeout too, so that's checked first. Any other read
+// error, such as a malformed chunked body or an HTTP/2 body shorter than its
+// Content-Length, is a 400.
+func bodyReadError(ctx context.Context, err error) error {
+	statusCode := http.StatusBadRequest
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		statusCode = http.StatusRequestTimeout
+	case errors.Is(ctx.Err(), context.Canceled):
+		statusCode = statusClientClosedRequest
+	}
+
+	return caddyhttp.Error(statusCode, err)
 }
 
 func (b *Core) logAppSecStatus() {
