@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"strings"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -98,12 +99,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	ctx = h.crowdsec.IncrementProcessedRequests(ctx, server, module, ip.Is6())
 
 	r = r.WithContext(ctx)
-	if err := h.crowdsec.CheckRequest(ctx, r); err != nil {
-		a := &core.AppSecError{}
-		if !errors.As(err, &a) {
-			return err
-		}
+	var a *core.AppSecError
+	if err := h.crowdsec.CheckRequest(ctx, r); err != nil && !errors.As(err, &a) {
+		return err
+	}
 
+	// Only AppSec can serve these endpoints. Count a pass-through result
+	// (including fail-open) once, as the ban we actually serve.
+	internalChallenge := strings.HasPrefix(r.URL.Path, "/crowdsec-internal/challenge/")
+	if internalChallenge && (a == nil || a.Action == "allow" || a.Action == "log") {
+		httputils.SetBlockVars(ctx, module, "ban", module, "")
+		h.crowdsec.IncrementBlockedRequests(server, module, "ban", ip.Is6())
+		return httputils.WriteResponse(w, h.logger, "ban", ip.String(), "", http.StatusForbidden, h.crowdsec.EnableCaddyError)
+	}
+
+	if a != nil {
 		switch a.Action {
 		case "allow":
 			// nothing to do
@@ -119,6 +129,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			h.crowdsec.IncrementBlockedRequests(server, module, a.Action, ip.Is6())
 
 			c := a.Challenge
+			if c == nil {
+				return httputils.WriteResponse(w, h.logger, a.Action, ip.String(), a.Duration, http.StatusForbidden, h.crowdsec.EnableCaddyError)
+			}
 			h.logger.Debug("serving appsec challenge response", zap.String("ip", ip.String()), zap.Int("status", c.StatusCode))
 			return httputils.WriteChallengeResponse(w, c.StatusCode, c.Headers, c.Cookies, c.Body, r.TLS != nil)
 		default:

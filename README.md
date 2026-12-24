@@ -105,9 +105,9 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `lapi_timeout`          | Maximum time for a live decision lookup, and for the background periodic decision pull and metrics push. The initial decision pull gets a larger derived budget.   | `10s`                    |
 | `enable_hard_fails`     | Caddy fails to start if CrowdSec API is unreachable.                                                                                                                | `false`                  |
 | `appsec_url`            | The URL of the CrowdSec AppSec component.                                                                                                                           | `<empty>` *(disabled)*   |
-| `appsec_max_body_bytes` | Maximum request body size sent to AppSec.                                                                                                                           | `0` *(full request)*     |
+| `appsec_max_body_bytes` | Maximum request body size sent to AppSec. By default, only challenge submissions have a size limit (10 MiB).                                                        | `0`                      |
 | `appsec_timeout`        | Maximum time for request to AppSec component.                                                                                                                       | `2s`                     |
-| `appsec_fail_open`      | Ignore AppSec component connection errors.                                                                                                                          | `false`                  |
+| `appsec_fail_open`      | Allow ordinary requests on AppSec connection errors or unexpected HTTP statuses. Internal challenge endpoints never reach the upstream.                              | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
 
 #### Variables
@@ -195,7 +195,7 @@ See [examples/bot-detection](examples/bot-detection) for a complete setup.
 
 Some things to keep in mind:
 
-- The challenge submission is sent as the request body, so `appsec_max_body_bytes` must not be set lower than its size.
+- Challenge submissions must reach AppSec in full. Caddy returns HTTP 413 if a submission exceeds `appsec_max_body_bytes`. With no positive limit configured, submissions use CrowdSec's default of 10 MiB. Ordinary requests still follow the configured inspection limit.
 - The challenge response brings its own `Content-Security-Policy`, which replaces one set earlier in the handler chain. A `Content-Security-Policy` set by a deferred `header` directive (e.g. `header >Content-Security-Policy ...`) is applied afterwards and overrides it, which breaks the challenge.
 
 ## Demo
