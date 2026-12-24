@@ -169,9 +169,12 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	resp, err := a.client.Do(req)
 	if err != nil {
 		// A canceled request context means the downstream client went away
-		// before the AppSec check completed. This is not considered an error.
+		// before the AppSec check completed. That's not a problem with the AppSec
+		// component, but the request wasn't checked either, so it must not be
+		// handled further, also with fail open enabled. The status is 499, as for
+		// a client that went away while its body was read.
 		if errors.Is(err, context.Canceled) {
-			return nil
+			return caddyhttp.Error(statusClientClosedRequest, fmt.Errorf("client went away during AppSec check: %w", context.Canceled))
 		}
 
 		a.metricsProvider.IncrementTotalAppSecErrors()

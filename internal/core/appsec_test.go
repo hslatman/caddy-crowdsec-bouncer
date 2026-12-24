@@ -475,6 +475,51 @@ func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
 	}
 }
 
+// Test_appsec_checkRequest_clientWentAway verifies that a client going away
+// during the AppSec check results in a caddyhttp.HandlerError with status 499,
+// also with fail open enabled: the request wasn't checked, so it must not be
+// handled further.
+func Test_appsec_checkRequest_clientWentAway(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	for _, failOpen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail open %t", failOpen), func(t *testing.T) {
+			// hangs until the AppSec request is canceled
+			received := make(chan struct{})
+			s := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				close(received)
+				<-r.Context().Done()
+			}))
+			t.Cleanup(s.Close)
+
+			ctx, cancel := context.WithCancel(newCaddyVarsContext(t.Context()))
+			t.Cleanup(cancel)
+			caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+			ctx, _ = httputils.EnsureIP(ctx)
+
+			// net/http cancels the request context when the client goes away
+			go func() {
+				<-received
+				cancel()
+			}()
+
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+
+			a := newAppSec(s.URL, "test-apikey", 0, 10*time.Second, failOpen, logger, &metrics.Provider{})
+			err := a.checkRequest(ctx, r)
+
+			// Caddy finds the status with a type assertion, not errors.As, and
+			// ServeHTTP returns this error as is.
+			handlerErr, ok := err.(caddyhttp.HandlerError)
+			require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
+			assert.Equal(t, statusClientClosedRequest, handlerErr.StatusCode)
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.NotContains(t, err.Error(), strings.TrimPrefix(s.URL, "http://"),
+				"the AppSec address must not be exposed through the error")
+		})
+	}
+}
+
 // Test_appsec_checkRequest_missingIP verifies that a request without the
 // client IP in its context results in a caddyhttp.HandlerError, also with fail
 // open enabled: that covers the AppSec component, not the bouncer itself.
