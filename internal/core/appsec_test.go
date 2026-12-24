@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -306,6 +308,14 @@ func Test_appsec_checkRequest_bodyReadError(t *testing.T) {
 			readErr:        io.ErrUnexpectedEOF,
 			expectedStatus: statusClientClosedRequest,
 			expectedErr:    io.ErrUnexpectedEOF,
+		},
+		{
+			// net/http cancels the request context on a read timeout too
+			name:           "read timeout",
+			ctx:            newContext(canceledCtx),
+			readErr:        &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded},
+			expectedStatus: http.StatusRequestTimeout,
+			expectedErr:    os.ErrDeadlineExceeded,
 		},
 		{
 			name:           "status of the body reader is kept",

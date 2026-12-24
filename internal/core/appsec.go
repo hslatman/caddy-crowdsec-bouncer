@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -247,14 +248,19 @@ const statusClientClosedRequest = 499
 // sets {http.error.status_code} and {http.error.message} for handle_errors
 // and the access log; a plain error leaves both empty. An error that already
 // is a [caddyhttp.HandlerError], such as the 413 of Caddy's request_body
-// handler, keeps its status. If the client went away, which net/http signals
-// for HTTP/1 by canceling the request context when a read from the
-// connection fails (closed, or a read timeout), the status is 499, as in
-// Caddy's reverse_proxy. Any other read error, such as a malformed chunked
-// body, is a 400.
+// handler, keeps its status. A read timeout, such as Caddy's read_body
+// timeout, is a 408; the client is still connected and sees it. If the client
+// went away, which net/http signals by canceling the request context, the
+// status is 499, as in Caddy's reverse_proxy. For HTTP/1, net/http cancels
+// the context on a read timeout too, so that's checked first. Any other read
+// error, such as a malformed chunked body or an HTTP/2 body shorter than its
+// Content-Length, is a 400.
 func bodyReadError(ctx context.Context, err error) error {
 	statusCode := http.StatusBadRequest
-	if errors.Is(ctx.Err(), context.Canceled) {
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		statusCode = http.StatusRequestTimeout
+	case errors.Is(ctx.Err(), context.Canceled):
 		statusCode = statusClientClosedRequest
 	}
 
