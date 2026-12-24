@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -376,14 +377,6 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		return s.URL
 	}
 
-	// declares a longer body than it sends, so reading the response fails
-	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "100")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = io.WriteString(w, `{"action":`)
-	}))
-	t.Cleanup(truncated.Close)
-
 	unreachable := httptest.NewServer(http.NotFoundHandler())
 	unreachable.Close()
 
@@ -405,8 +398,6 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		{"invalid URL", "http://[::1", http.StatusInternalServerError, "invalid appsec component URL"},
 		{"not authenticated", respondWith(http.StatusUnauthorized, ""), http.StatusInternalServerError, "appsec component not authenticated: 401 Unauthorized"},
 		{"internal error", respondWith(http.StatusInternalServerError, ""), http.StatusInternalServerError, "appsec component internal error: 500 Internal Server Error"},
-		{"block with invalid response", respondWith(http.StatusForbidden, "not json"), http.StatusBadGateway, "invalid appsec component response"},
-		{"block with truncated response", truncated.URL, http.StatusBadGateway, "invalid appsec component response"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -427,6 +418,60 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 			a = newAppSec(tt.apiURL, "test-apikey", 0, timeout, true, logger, &metrics.Provider{})
 			assert.NoError(t, a.checkRequest(ctx, r), "fail open must let the request through")
 		})
+	}
+}
+
+// Test_appsec_checkRequest_blockWithInvalidResponse verifies that a 403 from
+// the AppSec component is enforced as a ban when its response can't be read or
+// parsed, also with fail open enabled: the AppSec component responds with 403
+// (its default blocked_http_code) when the request has to be blocked, and fail
+// open covers an AppSec component that can't be used, not a block.
+func Test_appsec_checkRequest_blockWithInvalidResponse(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+	ctx, _ = httputils.EnsureIP(ctx)
+
+	respondWith := func(body string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+
+	// declares a longer body than it sends, so reading the response fails
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"action":`)
+	}))
+	t.Cleanup(truncated.Close)
+
+	tests := []struct {
+		name   string
+		apiURL string
+	}{
+		{"invalid response", respondWith("not json")},
+		{"empty response", respondWith("")},
+		{"truncated response", truncated.URL},
+	}
+	for _, tt := range tests {
+		for _, failOpen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fail open %t", tt.name, failOpen), func(t *testing.T) {
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+
+				a := newAppSec(tt.apiURL, "test-apikey", 0, 2*time.Second, failOpen, logger, &metrics.Provider{})
+				err := a.checkRequest(ctx, r)
+
+				var appSecErr *AppSecError
+				require.ErrorAs(t, err, &appSecErr)
+				assert.Equal(t, "ban", appSecErr.Action)
+				assert.Equal(t, http.StatusForbidden, appSecErr.StatusCode)
+			})
+		}
 	}
 }
 

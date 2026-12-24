@@ -196,9 +196,12 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 			err = json.Unmarshal(responseBody, &r)
 		}
 		if err != nil {
-			// a read error can contain the AppSec address, so it's only logged
-			a.logger.Error("failed parsing appsec component response", zap.Error(err), zap.String("appsec_url", a.apiURL))
-			return a.failOpenOrErr(caddyhttp.Error(http.StatusBadGateway, errors.New("invalid appsec component response")))
+			// The AppSec component responds with 403 (its default blocked_http_code)
+			// when the request has to be blocked; only the details are missing, so
+			// the request is banned with the default status. Fail open doesn't apply:
+			// it covers an AppSec component that can't be used, not a block.
+			a.logger.Error("failed parsing appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
+			return &AppSecError{Err: errors.New("appsec rule triggered"), Action: "ban", Duration: "", StatusCode: http.StatusForbidden}
 		}
 
 		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
