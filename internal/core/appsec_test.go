@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
@@ -545,41 +546,83 @@ func Test_appsec_checkRequest_customStatus(t *testing.T) {
 func Test_appsec_checkRequest_clientWentAway(t *testing.T) {
 	logger := zaptest.NewLogger(t)
 
-	for _, failOpen := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fail open %t", failOpen), func(t *testing.T) {
-			// hangs until the AppSec request is canceled
-			received := make(chan struct{})
-			s := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				close(received)
-				<-r.Context().Done()
-			}))
-			t.Cleanup(s.Close)
+	// sends the headers and part of the body, then waits for the AppSec request
+	// to be canceled
+	stallingWith := func(statusCode int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(statusCode)
+			_, _ = io.WriteString(w, `{"action":`)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}
 
-			ctx, cancel := context.WithCancel(newCaddyVarsContext(t.Context()))
-			t.Cleanup(cancel)
-			caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
-			ctx, _ = httputils.EnsureIP(ctx)
+	tests := []struct {
+		name string
+		// whileReading cancels after the response headers are in, so that
+		// reading the response body is what gets canceled
+		whileReading bool
+		handler      func(received chan<- struct{}) http.HandlerFunc
+	}{
+		{
+			name: "during call",
+			handler: func(received chan<- struct{}) http.HandlerFunc {
+				return func(_ http.ResponseWriter, r *http.Request) {
+					close(received)
+					<-r.Context().Done()
+				}
+			},
+		},
+		{
+			name:         "while reading block",
+			whileReading: true,
+			handler:      func(chan<- struct{}) http.HandlerFunc { return stallingWith(http.StatusForbidden) },
+		},
+		{
+			name:         "while reading custom status",
+			whileReading: true,
+			handler:      func(chan<- struct{}) http.HandlerFunc { return stallingWith(http.StatusTeapot) },
+		},
+	}
+	for _, tt := range tests {
+		for _, failOpen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fail open %t", tt.name, failOpen), func(t *testing.T) {
+				received := make(chan struct{})
+				s := httptest.NewServer(tt.handler(received))
+				t.Cleanup(s.Close)
 
-			// net/http cancels the request context when the client goes away
-			go func() {
-				<-received
-				cancel()
-			}()
+				ctx, cancel := context.WithCancel(newCaddyVarsContext(t.Context()))
+				t.Cleanup(cancel)
+				caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+				ctx, _ = httputils.EnsureIP(ctx)
 
-			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
 
-			a := newAppSec(s.URL, "test-apikey", 0, 10*time.Second, failOpen, logger, &metrics.Provider{})
-			err := a.checkRequest(ctx, r)
+				a := newAppSec(s.URL, "test-apikey", 0, 10*time.Second, failOpen, logger, &metrics.Provider{})
 
-			// Caddy finds the status with a type assertion, not errors.As, and
-			// ServeHTTP returns this error as is.
-			handlerErr, ok := err.(caddyhttp.HandlerError)
-			require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
-			assert.Equal(t, statusClientClosedRequest, handlerErr.StatusCode)
-			assert.ErrorIs(t, err, context.Canceled)
-			assert.NotContains(t, err.Error(), strings.TrimPrefix(s.URL, "http://"),
-				"the AppSec address must not be exposed through the error")
-		})
+				// net/http cancels the request context when the client goes away
+				if tt.whileReading {
+					a.client.Transport = cancelAfterRoundTrip{rt: a.client.Transport, cancel: cancel}
+				} else {
+					go func() {
+						<-received
+						cancel()
+					}()
+				}
+
+				err := a.checkRequest(ctx, r)
+
+				// Caddy finds the status with a type assertion, not errors.As, and
+				// ServeHTTP returns this error as is.
+				handlerErr, ok := err.(caddyhttp.HandlerError)
+				require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
+				assert.Equal(t, statusClientClosedRequest, handlerErr.StatusCode)
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.NotContains(t, err.Error(), strings.TrimPrefix(s.URL, "http://"),
+					"the AppSec address must not be exposed through the error")
+			})
+		}
 	}
 }
 
@@ -604,5 +647,182 @@ func Test_appsec_checkRequest_missingIP(t *testing.T) {
 		handlerErr, ok := err.(caddyhttp.HandlerError)
 		require.Truef(t, ok, "expected a caddyhttp.HandlerError with fail open %t, got %T: %v", failOpen, err, err)
 		assert.Equal(t, http.StatusInternalServerError, handlerErr.StatusCode)
+	}
+}
+
+// cancelAfterRoundTrip cancels the request context as soon as the response
+// headers are in, so that reading the response body is what gets canceled.
+type cancelAfterRoundTrip struct {
+	rt     http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.rt.RoundTrip(r)
+	c.cancel()
+	return resp, err
+}
+
+// counterValue returns the value of the counter named name in registry, or 0
+// when it was never incremented.
+func counterValue(t *testing.T, registry *prometheus.Registry, name string) float64 {
+	t.Helper()
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+
+	var value float64
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			value += m.GetCounter().GetValue()
+		}
+	}
+
+	return value
+}
+
+// Test_appsec_checkRequest_metrics verifies that an AppSec error is counted
+// only when interacting with the AppSec component actually failed, and not
+// when its response was read and acted on, when the client went away, or when
+// the AppSec component wasn't called.
+func Test_appsec_checkRequest_metrics(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	respondWith := func(statusCode int, body string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(statusCode)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+
+	// hangs until the AppSec request is canceled or times out
+	hangingHandler := func(received chan<- struct{}) http.HandlerFunc {
+		return func(_ http.ResponseWriter, r *http.Request) {
+			if received != nil {
+				close(received)
+			}
+			<-r.Context().Done()
+		}
+	}
+
+	hanging := httptest.NewServer(hangingHandler(nil))
+	t.Cleanup(hanging.Close)
+
+	// declares a longer body than it sends, so reading the response fails
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"action":`)
+	}))
+	t.Cleanup(truncated.Close)
+
+	// sends the headers and part of the body, then waits for the AppSec request
+	// to be canceled
+	stalling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"action":`)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(stalling.Close)
+
+	unreachable := httptest.NewServer(http.NotFoundHandler())
+	unreachable.Close()
+
+	tests := []struct {
+		name           string
+		apiURL         string
+		noIP           bool
+		requestBody    io.Reader
+		prepare        func(a *appsec, cancel context.CancelFunc)
+		expectedCalls  float64
+		expectedErrors float64
+	}{
+		// the response is read and acted on
+		{name: "allowed", apiURL: respondWith(http.StatusOK, `{"action":"allow","http_status":200}`), expectedCalls: 1},
+		{name: "blocked", apiURL: respondWith(http.StatusForbidden, `{"action":"ban","http_status":403}`), expectedCalls: 1},
+		{name: "custom passed code", apiURL: respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), expectedCalls: 1},
+		{name: "custom passed code without body", apiURL: respondWith(http.StatusNoContent, ""), expectedCalls: 1},
+		{name: "custom blocked code", apiURL: respondWith(http.StatusTeapot, `{"action":"ban","http_status":403}`), expectedCalls: 1},
+		{name: "custom blocked code 401", apiURL: respondWith(http.StatusUnauthorized, `{"action":"ban","http_status":403}`), expectedCalls: 1},
+		{name: "custom blocked code 500", apiURL: respondWith(http.StatusInternalServerError, `{"action":"ban","http_status":403}`), expectedCalls: 1},
+
+		// interacting with the AppSec component failed
+		{name: "unreachable", apiURL: unreachable.URL, expectedCalls: 1, expectedErrors: 1},
+		{name: "timeout", apiURL: hanging.URL, expectedCalls: 1, expectedErrors: 1},
+		{name: "not authenticated", apiURL: respondWith(http.StatusUnauthorized, ""), expectedCalls: 1, expectedErrors: 1},
+		{name: "internal error", apiURL: respondWith(http.StatusInternalServerError, ""), expectedCalls: 1, expectedErrors: 1},
+		{name: "wrong path", apiURL: respondWith(http.StatusNotFound, "404 page not found\n"), expectedCalls: 1, expectedErrors: 1},
+		{name: "proxy unavailable", apiURL: respondWith(http.StatusServiceUnavailable, ""), expectedCalls: 1, expectedErrors: 1},
+		{name: "block with invalid response", apiURL: respondWith(http.StatusForbidden, "not json"), expectedCalls: 1, expectedErrors: 1},
+		{name: "block with truncated response", apiURL: truncated.URL, expectedCalls: 1, expectedErrors: 1},
+
+		// the client went away; not a problem with the AppSec component
+		{
+			name: "client went away during call",
+			prepare: func(a *appsec, cancel context.CancelFunc) {
+				received := make(chan struct{})
+				s := httptest.NewServer(hangingHandler(received))
+				t.Cleanup(s.Close)
+				a.apiURL = s.URL
+				go func() {
+					<-received
+					cancel()
+				}()
+			},
+			expectedCalls: 1,
+		},
+		{
+			name:   "client went away while reading response",
+			apiURL: stalling.URL,
+			prepare: func(a *appsec, cancel context.CancelFunc) {
+				a.client.Transport = cancelAfterRoundTrip{rt: a.client.Transport, cancel: cancel}
+			},
+			expectedCalls: 1,
+		},
+
+		// the AppSec component isn't called
+		{name: "disabled", apiURL: ""},
+		{name: "invalid URL", apiURL: "http://[::1"},
+		{name: "missing client IP", apiURL: respondWith(http.StatusOK, ""), noIP: true},
+		{name: "unreadable request body", apiURL: respondWith(http.StatusOK, ""), requestBody: iotest.ErrReader(io.ErrUnexpectedEOF)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := prometheus.NewRegistry()
+			provider, err := metrics.NewProvider(metrics.Config{CaddyMetricsRegistry: registry, Logger: logger})
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(newCaddyVarsContext(t.Context()))
+			t.Cleanup(cancel)
+			if !tt.noIP {
+				caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+				ctx, _ = httputils.EnsureIP(ctx)
+			}
+
+			var r *http.Request
+			if tt.requestBody != nil {
+				r = httptest.NewRequestWithContext(ctx, http.MethodPost, "/path", tt.requestBody)
+				r.ContentLength = 100
+			} else {
+				r = httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+			}
+
+			a := newAppSec(tt.apiURL, "test-apikey", 0, 500*time.Millisecond, false, logger, provider)
+			if tt.prepare != nil {
+				tt.prepare(a, cancel)
+			}
+
+			_ = a.checkRequest(ctx, r)
+
+			assert.Equal(t, tt.expectedCalls, counterValue(t, registry, "crowdsec_appsec_lapi_requests_total"), "AppSec calls")
+			assert.Equal(t, tt.expectedErrors, counterValue(t, registry, "crowdsec_appsec_lapi_requests_failures_total"), "AppSec errors")
+		})
 	}
 }

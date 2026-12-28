@@ -169,13 +169,8 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	a.metricsProvider.IncrementTotalAppSecCalls()
 	resp, err := a.client.Do(req)
 	if err != nil {
-		// A canceled request context means the downstream client went away
-		// before the AppSec check completed. That's not a problem with the AppSec
-		// component, but the request wasn't checked either, so it must not be
-		// handled further, also with fail open enabled. The status is 499, as for
-		// a client that went away while its body was read.
 		if errors.Is(err, context.Canceled) {
-			return caddyhttp.Error(statusClientClosedRequest, fmt.Errorf("client went away during AppSec check: %w", context.Canceled))
+			return clientWentAwayError()
 		}
 
 		a.metricsProvider.IncrementTotalAppSecErrors()
@@ -197,6 +192,9 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		return nil
 	case http.StatusForbidden:
 		r, err := readAppSecResponse(resp)
+		if errors.Is(err, context.Canceled) {
+			return clientWentAwayError()
+		}
 		if err != nil {
 			// The AppSec component responds with 403 (its default blocked_http_code)
 			// when the request has to be blocked; only the details are missing, so
@@ -214,12 +212,16 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	// passed_http_code or blocked_http_code is honored, also when it's a status
 	// the AppSec component uses for its own errors, such as 401 or 500. Those
 	// errors come without a body.
-	if r, err := readAppSecResponse(resp); err == nil && r.Action != "" {
-		if r.Action == "allow" {
+	decision, err := readAppSecResponse(resp)
+	if errors.Is(err, context.Canceled) {
+		return clientWentAwayError()
+	}
+	if err == nil && decision.Action != "" {
+		if decision.Action == "allow" {
 			return nil
 		}
 
-		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
+		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, Duration: "", StatusCode: decision.StatusCode}
 	}
 
 	// a custom passed_http_code that can't have a body, such as 204
@@ -247,6 +249,16 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
 	}
+}
+
+// clientWentAwayError is returned when the downstream client went away during
+// the AppSec check, which net/http signals by canceling the request context.
+// That's not a problem with the AppSec component, so it's not counted as an
+// AppSec error, but the request wasn't checked either, so it must not be
+// handled further, also with fail open enabled. The status is 499, as for a
+// client that went away while its body was read.
+func clientWentAwayError() error {
+	return caddyhttp.Error(statusClientClosedRequest, fmt.Errorf("client went away during AppSec check: %w", context.Canceled))
 }
 
 // readAppSecResponse reads the decision the AppSec component sends in its
