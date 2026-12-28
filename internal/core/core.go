@@ -221,6 +221,8 @@ func (b *Core) Run(ctx context.Context) {
 	b.startedAt = time.Now()
 	b.logger.Info("started", b.zapField())
 
+	b.startConnectivityProbe(b.ctx)
+
 	// when using the live bouncer only the metrics provider needs
 	// to be initialized. Return early without starting other processes.
 	if !b.useStreamingBouncer {

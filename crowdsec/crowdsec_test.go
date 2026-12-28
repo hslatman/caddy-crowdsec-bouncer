@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,9 +175,13 @@ func TestCrowdSecValidates(t *testing.T) {
 
 func TestCrowdSecStreamingBouncerRuntime(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent()) // ignore current ones; they're deep in the Caddy stack
-	requestCount := 0
+	var requestCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount += 1
+		// the connectivity check at startup runs in the background, so it's not
+		// counted; it may not have run before the bouncer stops
+		if r.URL.Query().Get("ip") != "127.0.0.255" {
+			requestCount.Add(1)
+		}
 		w.WriteHeader(200) // just accept any request
 		w.Write(nil)       // nolint
 	}))
@@ -228,14 +233,18 @@ func TestCrowdSecStreamingBouncerRuntime(t *testing.T) {
 	wg.Wait()
 
 	// expect a single request to have been performed
-	assert.Equal(t, 1, requestCount)
+	assert.Equal(t, int32(1), requestCount.Load())
 }
 
 func TestCrowdSecliveBouncerRuntime(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent()) // ignore current ones; they're deep in the Caddy stack
-	requestCount := 0
+	var requestCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount += 1
+		// the connectivity check at startup runs in the background, so it's not
+		// counted; it may not have run before the bouncer stops
+		if r.URL.Query().Get("ip") != "127.0.0.255" {
+			requestCount.Add(1)
+		}
 		w.WriteHeader(200) // just accept any request
 		w.Write(nil)       // nolint
 	}))
@@ -277,7 +286,7 @@ func TestCrowdSecliveBouncerRuntime(t *testing.T) {
 	require.NoError(t, err)
 
 	// expect a single request to have been performed
-	assert.Equal(t, 1, requestCount)
+	assert.Equal(t, int32(1), requestCount.Load())
 }
 
 type fakeDockerProxyModule struct{}

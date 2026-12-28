@@ -148,15 +148,9 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 			req.Header.Add(key, value)
 		}
 	}
-	req.Header.Set("X-Crowdsec-Appsec-Ip", originalIP.String())
 	// only the origin-form (path and query) is forwarded; absolute-form request
 	// targets result in a URI with a scheme, which CrowdSec (1.8.3+) rejects.
-	req.Header.Set("X-Crowdsec-Appsec-Uri", r.URL.RequestURI())
-	req.Header.Set("X-Crowdsec-Appsec-Host", r.Host)
-	req.Header.Set("X-Crowdsec-Appsec-Verb", r.Method)
-	req.Header.Set("X-Crowdsec-Appsec-Api-Key", a.apiKey)
-	req.Header.Set("X-Crowdsec-Appsec-User-Agent", r.Header.Get("User-Agent"))
-	req.Header.Set("User-Agent", userAgentName)
+	a.setAppSecHeaders(req, originalIP.String(), r.URL.RequestURI(), r.Host, r.Method, r.Header.Get("User-Agent"))
 
 	// explicitly setting the content length results in CrowdSec (1.6.4) properly
 	// accepting the request body. Without this the Content-Length header won't be
@@ -191,7 +185,7 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	case http.StatusOK:
 		return nil
 	case http.StatusForbidden:
-		r, err := readAppSecResponse(resp)
+		decision, err := readAppSecResponse(resp)
 		if errors.Is(err, context.Canceled) {
 			return clientWentAwayError()
 		}
@@ -205,7 +199,7 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 			return &AppSecError{Err: errors.New("appsec rule triggered"), Action: "ban", Duration: "", StatusCode: http.StatusForbidden}
 		}
 
-		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
+		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, Duration: "", StatusCode: decision.StatusCode}
 	}
 
 	// The AppSec component sends its decision with any status, so that a custom
@@ -249,6 +243,54 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
 	}
+}
+
+// setAppSecHeaders sets the headers that describe the request to check to the
+// AppSec component, and authenticate with it.
+func (a *appsec) setAppSecHeaders(req *http.Request, ip, uri, host, verb, userAgent string) {
+	req.Header.Set("X-Crowdsec-Appsec-Ip", ip)
+	req.Header.Set("X-Crowdsec-Appsec-Uri", uri)
+	req.Header.Set("X-Crowdsec-Appsec-Host", host)
+	req.Header.Set("X-Crowdsec-Appsec-Verb", verb)
+	req.Header.Set("X-Crowdsec-Appsec-Api-Key", a.apiKey)
+	req.Header.Set("X-Crowdsec-Appsec-User-Agent", userAgent)
+	req.Header.Set("User-Agent", userAgentName)
+}
+
+// ping checks whether the AppSec component can be used, by having it check a
+// benign request, so that a wrong appsec_url or api_key shows up at startup
+// instead of on each request. It works if it responds with a decision, or with
+// a 2xx (a passed_http_code that can't have a body). Unlike checkRequest, it
+// doesn't update the AppSec metrics, and the error it returns can contain the
+// AppSec URL, as it's only logged.
+func (a *appsec) ping(ctx context.Context) error {
+	if a.apiURL == "" {
+		return nil // AppSec component not enabled
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.apiURL, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("invalid appsec component URL: %w", err)
+	}
+	a.setAppSecHeaders(req, "127.0.0.1", "/", "localhost", http.MethodGet, userAgentName)
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("appsec component unavailable: %w", err)
+	}
+	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	if decision, err := readAppSecResponse(resp); err == nil && decision.Action != "" {
+		return nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("appsec component not authenticated: %s", resp.Status)
+	}
+
+	return fmt.Errorf("appsec component returned unexpected status: %s", resp.Status)
 }
 
 // clientWentAwayError is returned when the downstream client went away during
