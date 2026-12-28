@@ -110,7 +110,7 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `appsec_fail_open`      | Allow requests when the AppSec component is unreachable, times out, or errors (401, 404, 500, ...). Otherwise a Caddy error (503, 500). Blocks are always enforced. | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
 
-At startup, the bouncer checks in the background whether it can reach the Local API and, when `appsec_url` is set, use the AppSec component. If it can't, it logs a warning naming the settings to check, such as a wrong `appsec_url` path, which otherwise makes every request fail with `appsec_fail_open` disabled. The check doesn't delay startup. With `enable_hard_fails`, only the AppSec component is checked.
+A malformed `appsec_url` is rejected when the config is loaded. At startup, the bouncer also checks in the background whether it can use the AppSec component, when `appsec_url` is set, and, in live mode, the Local API. If one rejects the check, such as for a wrong `api_key` or a wrong `appsec_url` path (which otherwise makes every request fail with `appsec_fail_open` disabled), it logs an error naming the settings to check. If one can't be reached, it logs a warning instead, as it may still be starting. The check doesn't delay startup. In streaming mode, the initial decision pull already reports an unreachable Local API, and with `enable_hard_fails` the Local API isn't checked this way.
 
 #### Variables
 

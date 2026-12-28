@@ -151,6 +151,60 @@ func TestCrowdSecValidates(t *testing.T) {
 			}`,
 			wantErr: true,
 		},
+		{
+			name: "ok/appsec-url",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "http://localhost:7422"
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "ok/appsec-url-with-path",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "https://appsec.example.com:7422/check"
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "fail/appsec-url-unparseable",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "http://[::1"
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "fail/appsec-url-without-scheme",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "localhost:7422"
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "fail/appsec-url-unsupported-scheme",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "ftp://localhost:7422"
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "fail/appsec-url-without-host",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "http:///path"
+			}`,
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

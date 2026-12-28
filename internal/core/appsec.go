@@ -260,9 +260,11 @@ func (a *appsec) setAppSecHeaders(req *http.Request, ip, uri, host, verb, userAg
 // ping checks whether the AppSec component can be used, by having it check a
 // benign request, so that a wrong appsec_url or api_key shows up at startup
 // instead of on each request. It works if it responds with a decision, or with
-// a 2xx (a passed_http_code that can't have a body). Unlike checkRequest, it
-// doesn't update the AppSec metrics, and the error it returns can contain the
-// AppSec URL, as it's only logged.
+// a 2xx (a passed_http_code that can't have a body). A failure that may resolve
+// by itself, such as an AppSec component that's still starting, is an
+// [unreachableError]. Unlike checkRequest, it doesn't update the AppSec
+// metrics, and the error it returns can contain the AppSec URL, as it's only
+// logged.
 func (a *appsec) ping(ctx context.Context) error {
 	if a.apiURL == "" {
 		return nil // AppSec component not enabled
@@ -276,7 +278,7 @@ func (a *appsec) ping(ctx context.Context) error {
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("appsec component unavailable: %w", err)
+		return unreachableError{fmt.Errorf("appsec component unavailable: %w", err)}
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
@@ -285,6 +287,9 @@ func (a *appsec) ping(ctx context.Context) error {
 	}
 	if decision, err := readAppSecResponse(resp); err == nil && decision.Action != "" {
 		return nil
+	}
+	if isTemporarilyUnavailable(resp.StatusCode) {
+		return unreachableError{fmt.Errorf("appsec component temporarily unavailable: %s", resp.Status)}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return fmt.Errorf("appsec component not authenticated: %s", resp.Status)

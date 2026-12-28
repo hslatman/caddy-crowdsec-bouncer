@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime/debug"
@@ -190,6 +191,9 @@ func (c *CrowdSec) Validate() error {
 		}
 	}
 	if err := c.validateLAPITimeout(); err != nil {
+		return err
+	}
+	if err := c.validateAppSecURL(); err != nil {
 		return err
 	}
 
@@ -400,6 +404,28 @@ func (c *CrowdSec) lapiTimeout() time.Duration {
 func (c *CrowdSec) validateLAPITimeout() error {
 	if c.LAPITimeout < 0 {
 		return errors.New("lapi timeout must be positive")
+	}
+
+	return nil
+}
+
+// validateAppSecURL rejects an appsec_url that a request can't be made to, so
+// that it's caught when the config is loaded, also by caddy validate, instead
+// of failing every request that the AppSec handler checks.
+func (c *CrowdSec) validateAppSecURL() error {
+	if c.AppSecUrl == "" {
+		return nil // AppSec disabled
+	}
+
+	u, err := url.Parse(c.AppSecUrl)
+	if err != nil {
+		return fmt.Errorf("invalid appsec_url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("invalid appsec_url %q: scheme must be http or https", c.AppSecUrl)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid appsec_url %q: host must not be empty", c.AppSecUrl)
 	}
 
 	return nil

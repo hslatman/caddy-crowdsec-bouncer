@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,18 +45,22 @@ func Test_appsec_ping(t *testing.T) {
 		name        string
 		apiURL      string
 		expectedErr string // empty when the AppSec component can be used
+		unreachable bool   // whether the failure may resolve by itself
 	}{
-		{"disabled", "", ""},
-		{"allowed", respondWith(http.StatusOK, `{"action":"allow","http_status":200}`), ""},
-		{"blocked", respondWith(http.StatusForbidden, `{"action":"ban","http_status":403}`), ""},
-		{"custom passed code without body", respondWith(http.StatusNoContent, ""), ""},
-		{"custom blocked code", respondWith(http.StatusTeapot, `{"action":"ban","http_status":403}`), ""},
-		{"unreachable", unreachable.URL, "appsec component unavailable"},
-		{"invalid URL", "http://[::1", "invalid appsec component URL"},
-		{"not authenticated", respondWith(http.StatusUnauthorized, ""), "appsec component not authenticated: 401 Unauthorized"},
-		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), "appsec component returned unexpected status: 404 Not Found"},
-		{"internal error", respondWith(http.StatusInternalServerError, ""), "appsec component returned unexpected status: 500 Internal Server Error"},
-		{"block with invalid response", respondWith(http.StatusForbidden, "not json"), "appsec component returned unexpected status: 403 Forbidden"},
+		{"disabled", "", "", false},
+		{"allowed", respondWith(http.StatusOK, `{"action":"allow","http_status":200}`), "", false},
+		{"blocked", respondWith(http.StatusForbidden, `{"action":"ban","http_status":403}`), "", false},
+		{"custom passed code without body", respondWith(http.StatusNoContent, ""), "", false},
+		{"custom blocked code", respondWith(http.StatusTeapot, `{"action":"ban","http_status":403}`), "", false},
+		{"unreachable", unreachable.URL, "appsec component unavailable", true},
+		{"proxy bad gateway", respondWith(http.StatusBadGateway, ""), "appsec component temporarily unavailable: 502 Bad Gateway", true},
+		{"proxy unavailable", respondWith(http.StatusServiceUnavailable, ""), "appsec component temporarily unavailable: 503 Service Unavailable", true},
+		{"proxy timeout", respondWith(http.StatusGatewayTimeout, ""), "appsec component temporarily unavailable: 504 Gateway Timeout", true},
+		{"invalid URL", "http://[::1", "invalid appsec component URL", false},
+		{"not authenticated", respondWith(http.StatusUnauthorized, ""), "appsec component not authenticated: 401 Unauthorized", false},
+		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), "appsec component returned unexpected status: 404 Not Found", false},
+		{"internal error", respondWith(http.StatusInternalServerError, ""), "appsec component returned unexpected status: 500 Internal Server Error", false},
+		{"block with invalid response", respondWith(http.StatusForbidden, "not json"), "appsec component returned unexpected status: 403 Forbidden", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -70,6 +75,7 @@ func Test_appsec_ping(t *testing.T) {
 				assert.NoError(t, err)
 			} else {
 				assert.ErrorContains(t, err, tt.expectedErr)
+				assert.Equal(t, tt.unreachable, errors.As(err, new(unreachableError)), "whether the failure may resolve by itself")
 			}
 
 			// the probe isn't a request that's checked
@@ -83,13 +89,20 @@ func Test_appsec_ping(t *testing.T) {
 // AppSec URLs, logging to logger.
 func newLiveCore(t *testing.T, apiURL, appSecURL string, shouldFailHard bool, logger *zap.Logger) *Core {
 	t.Helper()
+	return newTestCore(t, apiURL, appSecURL, false, shouldFailHard, logger)
+}
+
+// newTestCore creates a Core with the given LAPI and AppSec URLs, logging to
+// logger.
+func newTestCore(t *testing.T, apiURL, appSecURL string, streaming, shouldFailHard bool, logger *zap.Logger) *Core {
+	t.Helper()
 
 	b, err := New(Config{
 		APIKey:           "test-apikey",
 		APIURL:           apiURL,
 		AppSecURL:        appSecURL,
 		AppSecTimeout:    2 * time.Second,
-		StreamingEnabled: false,
+		StreamingEnabled: streaming,
 		TickerInterval:   10 * time.Second,
 		LAPITimeout:      10 * time.Second,
 		ShouldFailHard:   shouldFailHard,
@@ -98,6 +111,15 @@ func newLiveCore(t *testing.T, apiURL, appSecURL string, shouldFailHard bool, lo
 	require.NoError(t, err)
 
 	return b
+}
+
+// respondWithStatus returns the URL of a server that responds to anything
+// with statusCode and no body.
+func respondWithStatus(t *testing.T, statusCode int) string {
+	t.Helper()
+
+	s, _ := countingServer(t, statusCode, "")
+	return s.URL
 }
 
 // countingServer responds with statusCode and body, and counts the requests
@@ -121,33 +143,74 @@ func TestCore_startConnectivityProbe(t *testing.T) {
 	unreachable := httptest.NewServer(http.NotFoundHandler())
 	unreachable.Close()
 
-	t.Run("warns when they can't be used", func(t *testing.T) {
-		observed, logs := observer.New(zapcore.WarnLevel)
-		appSec, _ := countingServer(t, http.StatusNotFound, "404 page not found\n")
+	lapiUnreachable := "CrowdSec LAPI can't be reached; it may still be starting, or api_url is wrong"
+	lapiMisconfigured := "CrowdSec LAPI can't be used; check api_url and api_key"
+	appSecUnreachable := "AppSec component can't be reached; it may still be starting, or appsec_url is wrong"
+	appSecMisconfigured := "AppSec component can't be used; check appsec_url and api_key"
 
-		b := newLiveCore(t, unreachable.URL+"/", appSec.URL, false, zap.New(observed))
-		require.NoError(t, b.Init())
-		b.Run(t.Context())
-		t.Cleanup(func() { _ = b.Shutdown() })
+	tests := []struct {
+		name          string
+		lapiURL       string
+		appSecURL     string
+		lapiMessage   string
+		lapiLevel     zapcore.Level
+		appSecMessage string
+		appSecLevel   zapcore.Level
+	}{
+		{
+			// such as when they're still starting
+			name:          "unreachable",
+			lapiURL:       unreachable.URL + "/",
+			appSecURL:     unreachable.URL,
+			lapiMessage:   lapiUnreachable,
+			lapiLevel:     zapcore.WarnLevel,
+			appSecMessage: appSecUnreachable,
+			appSecLevel:   zapcore.WarnLevel,
+		},
+		{
+			name:          "temporarily unavailable",
+			lapiURL:       respondWithStatus(t, http.StatusServiceUnavailable) + "/",
+			appSecURL:     respondWithStatus(t, http.StatusBadGateway),
+			lapiMessage:   lapiUnreachable,
+			lapiLevel:     zapcore.WarnLevel,
+			appSecMessage: appSecUnreachable,
+			appSecLevel:   zapcore.WarnLevel,
+		},
+		{
+			// a wrong API key, and a wrong path in appsec_url
+			name:          "misconfigured",
+			lapiURL:       respondWithStatus(t, http.StatusForbidden) + "/",
+			appSecURL:     respondWithStatus(t, http.StatusNotFound),
+			lapiMessage:   lapiMisconfigured,
+			lapiLevel:     zapcore.ErrorLevel,
+			appSecMessage: appSecMisconfigured,
+			appSecLevel:   zapcore.ErrorLevel,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			observed, logs := observer.New(zapcore.WarnLevel)
 
-		// The probe runs in the background, and stops when the bouncer stops. The
-		// CrowdSec client also logs the failed LAPI request, as an error.
-		lapiWarning := "CrowdSec LAPI can't be reached; check api_url and api_key"
-		appSecWarning := "AppSec component can't be used; check appsec_url and api_key"
-		require.Eventually(t, func() bool {
-			return logs.FilterMessage(lapiWarning).Len() == 1 && logs.FilterMessage(appSecWarning).Len() == 1
-		}, 5*time.Second, 10*time.Millisecond)
+			b := newLiveCore(t, tt.lapiURL, tt.appSecURL, false, zap.New(observed))
+			require.NoError(t, b.Init())
+			b.Run(t.Context())
+			t.Cleanup(func() { _ = b.Shutdown() })
 
-		lapiLogs := logs.FilterMessage(lapiWarning).All()
-		if assert.Len(t, lapiLogs, 1) {
-			assert.Equal(t, unreachable.URL+"/", lapiLogs[0].ContextMap()["api_url"])
-		}
-		appSecLogs := logs.FilterMessage(appSecWarning).All()
-		if assert.Len(t, appSecLogs, 1) {
-			assert.Equal(t, appSec.URL, appSecLogs[0].ContextMap()["appsec_url"])
-			assert.Contains(t, appSecLogs[0].ContextMap()["error"], "404 Not Found")
-		}
-	})
+			// The probe runs in the background, and stops when the bouncer stops.
+			// The CrowdSec client also logs a failed LAPI request, as an error.
+			require.Eventually(t, func() bool {
+				return logs.FilterMessage(tt.lapiMessage).Len() == 1 && logs.FilterMessage(tt.appSecMessage).Len() == 1
+			}, 5*time.Second, 10*time.Millisecond)
+
+			lapiLog := logs.FilterMessage(tt.lapiMessage).All()[0]
+			assert.Equal(t, tt.lapiLevel, lapiLog.Level)
+			assert.Equal(t, tt.lapiURL, lapiLog.ContextMap()["api_url"])
+
+			appSecLog := logs.FilterMessage(tt.appSecMessage).All()[0]
+			assert.Equal(t, tt.appSecLevel, appSecLog.Level)
+			assert.Equal(t, tt.appSecURL, appSecLog.ContextMap()["appsec_url"])
+		})
+	}
 
 	t.Run("doesn't warn when they can be used", func(t *testing.T) {
 		observed, logs := observer.New(zapcore.WarnLevel)
@@ -164,6 +227,31 @@ func TestCore_startConnectivityProbe(t *testing.T) {
 		assert.Zero(t, logs.Len(), "unexpected warnings: %v", logs.All())
 	})
 
+	// the initial decision pull checks the LAPI in streaming mode
+	t.Run("in streaming mode, only AppSec is checked", func(t *testing.T) {
+		observed, logs := observer.New(zapcore.WarnLevel)
+
+		var pings atomic.Int32
+		lapi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("ip") == "127.0.0.255" {
+				pings.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"new":[],"deleted":[]}`)
+		}))
+		t.Cleanup(lapi.Close)
+		appSec, appSecCount := countingServer(t, http.StatusNotFound, "404 page not found\n")
+
+		b := newTestCore(t, lapi.URL+"/", appSec.URL, true, false, zap.New(observed))
+		require.NoError(t, b.Init())
+		b.Run(t.Context())
+		t.Cleanup(func() { _ = b.Shutdown() })
+
+		require.Eventually(t, func() bool { return logs.FilterMessage(appSecMisconfigured).Len() == 1 }, 5*time.Second, 10*time.Millisecond)
+		assert.Equal(t, int32(1), appSecCount.Load())
+		assert.Zero(t, pings.Load(), "the probe must not check the LAPI in streaming mode")
+	})
+
 	// a failed LAPI request is fatal with hard fails, so it's not checked
 	t.Run("with hard fails, only AppSec is checked", func(t *testing.T) {
 		observed, logs := observer.New(zapcore.WarnLevel)
@@ -177,7 +265,7 @@ func TestCore_startConnectivityProbe(t *testing.T) {
 
 		require.Eventually(t, func() bool { return logs.Len() == 1 }, 5*time.Second, 10*time.Millisecond)
 		assert.Equal(t, int32(1), appSecCount.Load())
-		assert.Len(t, logs.FilterMessage("AppSec component can't be used; check appsec_url and api_key").All(), 1)
+		assert.Len(t, logs.FilterMessage(appSecMisconfigured).All(), 1)
 		assert.Zero(t, lapiCount.Load(), "the probe must not check the LAPI with hard fails")
 	})
 }
