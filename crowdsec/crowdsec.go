@@ -104,8 +104,8 @@ type CrowdSec struct {
 	// decision (such as a 401, a 500, or a 404 for a wrong path). When
 	// false (the default), such requests fail with a Caddy error that
 	// handle_errors routes can respond to: 503 when the AppSec component
-	// is temporarily unavailable (unreachable, timed out, or a 502, 503
-	// or 504), 500 otherwise. A block is always enforced, also when its
+	// is temporarily unavailable (unreachable, timed out, or a 429, 502,
+	// 503 or 504), 500 otherwise. A block is always enforced, also when its
 	// response can't be parsed.
 	AppSecFailOpen *bool `json:"appsec_fail_open,omitempty"`
 	// LAPITimeout is the maximum time to wait for a response from the
@@ -354,11 +354,15 @@ func (c *CrowdSec) IsAllowed(ctx context.Context, ip netip.Addr) (bool, *models.
 // MarkAppSecHandlerUsed records that an AppSec handler uses the CrowdSec app,
 // so that AppSec is only checked at startup when something uses it. The
 // AppSec handler calls it when it's provisioned, which is before the app
-// starts.
+// starts, and after the app is provisioned, as it gets the app through
+// [caddy.Context.App].
 func (c *CrowdSec) MarkAppSecHandlerUsed() {
-	if c.core != nil {
-		c.core.MarkAppSecHandlerUsed()
+	if c.core == nil {
+		// a bug: without it, AppSec wouldn't be checked at startup, and a
+		// misleading warning that no route uses the handler would be logged
+		panic("crowdsec: MarkAppSecHandlerUsed called before the app was provisioned")
 	}
+	c.core.MarkAppSecHandlerUsed()
 }
 
 // CheckRequest checks the incoming request against AppSec.

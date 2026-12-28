@@ -122,7 +122,8 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	if err != nil {
 		// the error contains the AppSec URL, so it's only logged
 		a.logger.Error("invalid appsec component URL", zap.Error(err), zap.String("appsec_url", a.apiURL))
-		// a problem with the bouncer's configuration, not the AppSec component
+		// The AppSec component can't be used, so fail open applies, as for a wrong
+		// path in appsec_url. Validate already rejects such a URL, though.
 		return a.failOpenOrErr(http.StatusInternalServerError, errors.New("invalid appsec component URL"))
 	}
 
@@ -225,16 +226,16 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 
 	// Without a decision, the request wasn't checked.
 	a.metricsProvider.IncrementTotalAppSecErrors()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
 		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component not authenticated: %s", resp.Status))
-	case http.StatusInternalServerError:
+	case resp.StatusCode == http.StatusInternalServerError:
 		a.logger.Error("appsec component internal error", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component internal error: %s", resp.Status))
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		// such as from a proxy in front of the AppSec component, which means it's
-		// temporarily unavailable
+	case isTemporarilyUnavailable(resp.StatusCode):
+		// such as from a proxy in front of the AppSec component that rate limits
+		// or can't reach it
 		a.logger.Error("appsec component returned unexpected status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusServiceUnavailable, fmt.Errorf("appsec component returned unexpected status: %s", resp.Status))
 	default:
@@ -260,8 +261,8 @@ func (a *appsec) setAppSecHeaders(req *http.Request, ip, uri, host, verb, userAg
 // ping checks whether the AppSec component can be used, by having it check a
 // benign request, so that a wrong appsec_url or api_key shows up at startup
 // instead of on each request. It works if it responds with a decision, or with
-// a 2xx (a passed_http_code that can't have a body). A failure that may resolve
-// by itself, such as an AppSec component that's still starting, is an
+// an empty 2xx (a passed_http_code that can't have a body). A failure that may
+// resolve by itself, such as an AppSec component that's still starting, is an
 // [unreachableError]. Unlike checkRequest, it doesn't update the AppSec
 // metrics, and the error it returns can contain the AppSec URL, as it's only
 // logged.
@@ -282,11 +283,24 @@ func (a *appsec) ping(ctx context.Context) error {
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return unreachableError{fmt.Errorf("reading appsec component response: %w", err)}
+	}
+
+	var decision appsecResponse
+	if err := json.Unmarshal(responseBody, &decision); err == nil && decision.Action != "" {
 		return nil
 	}
-	if decision, err := readAppSecResponse(resp); err == nil && decision.Action != "" {
-		return nil
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// The AppSec component sends its decision with a 2xx, unless it's a
+		// passed_http_code that can't have a body, such as 204. Anything else,
+		// such as a web page, means appsec_url points somewhere else, and every
+		// request would be allowed without being checked.
+		if len(bytes.TrimSpace(responseBody)) == 0 {
+			return nil
+		}
+		return fmt.Errorf("appsec component responded without a decision: %s", resp.Status)
 	}
 	if isTemporarilyUnavailable(resp.StatusCode) {
 		return unreachableError{fmt.Errorf("appsec component temporarily unavailable: %s", resp.Status)}
@@ -340,9 +354,9 @@ func isBodyUnreadable(httpReq *http.Request) bool {
 // a plain error leaves both empty, so a handle_errors route that responds with
 // the status fails. The AppSec component is a dependency of the bouncer, not
 // an upstream it proxies to, so an AppSec component that is temporarily
-// unavailable (unreachable, timed out, or a 502, 503 or 504) is a 503, and one
-// that fails otherwise (wrong API key, internal error, unexpected status) or a
-// misconfigured bouncer is a 500.
+// unavailable (unreachable, timed out, or a 429, 502, 503 or 504) is a 503,
+// and one that fails otherwise (wrong API key, internal error, unexpected
+// status) or a misconfigured bouncer is a 500.
 func (a *appsec) failOpenOrErr(statusCode int, err error) error {
 	if a.failOpen {
 		return nil

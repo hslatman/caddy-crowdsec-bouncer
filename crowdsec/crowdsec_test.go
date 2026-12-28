@@ -447,3 +447,10 @@ func TestCrowdSecLAPITimeout(t *testing.T) {
 		require.NoError(t, c.validateLAPITimeout())
 	})
 }
+
+func TestCrowdSec_MarkAppSecHandlerUsed(t *testing.T) {
+	t.Run("panics-before-provisioning", func(t *testing.T) {
+		c := &CrowdSec{}
+		assert.Panics(t, c.MarkAppSecHandlerUsed)
+	})
+}

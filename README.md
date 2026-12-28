@@ -110,7 +110,13 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `appsec_fail_open`      | Allow requests when the AppSec component is unreachable, times out, or errors (401, 404, 500, ...). Otherwise a Caddy error (503, 500). Blocks are always enforced. | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
 
-A malformed `appsec_url` is rejected when the config is loaded, and a warning is logged when `appsec_url` is set but no route uses the `appsec` handler. At startup, the bouncer also checks in the background whether it can use the AppSec component, when an `appsec` handler uses it, and, in live mode, the Local API. If one rejects the check, such as for a wrong `api_key` or a wrong `appsec_url` path (which otherwise makes every request fail with `appsec_fail_open` disabled), it logs an error naming the settings to check. If one can't be reached, it logs a warning instead, as it may still be starting. The check doesn't delay startup. In streaming mode, the initial decision pull already reports an unreachable Local API, and with `enable_hard_fails` the Local API isn't checked this way.
+The bouncer also helps catch configuration mistakes early:
+
+- **When the config is loaded**, a malformed `appsec_url` is rejected, and a warning is logged if `appsec_url` is set but no route uses the `appsec` handler.
+- **At startup**, it checks in the background whether it can use the AppSec component (only when an `appsec` handler uses it) and, in live mode, the Local API. This doesn't delay startup.
+  - If a component responds but rejects the check, for example because of a wrong `api_key`, a wrong `appsec_url` path, or an `appsec_url` that isn't the AppSec component, an error is logged that names the settings to check. Fix these: with `appsec_fail_open` disabled, a wrong `api_key` or path makes every request the `appsec` handler checks fail, and an `appsec_url` that isn't the AppSec component may let requests through without inspection.
+  - If a component can't be reached or is temporarily unavailable (429, 502, 503, 504), a warning is logged instead, as it may still be starting.
+  - The Local API isn't checked this way in streaming mode, where the initial decision pull already reports it, or with `enable_hard_fails`.
 
 #### Variables
 

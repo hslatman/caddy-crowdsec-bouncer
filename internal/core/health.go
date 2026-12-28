@@ -49,10 +49,11 @@ func (e unreachableError) Unwrap() error {
 }
 
 // isTemporarilyUnavailable reports whether statusCode means that a component,
-// or a proxy in front of it, is temporarily unavailable.
+// or a proxy in front of it, is temporarily unavailable: it's rate limited
+// (429), or can't be reached or is down (502, 503, 504).
 func isTemporarilyUnavailable(statusCode int) bool {
 	switch statusCode {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return true
 	default:
 		return false
@@ -60,9 +61,9 @@ func isTemporarilyUnavailable(statusCode int) bool {
 }
 
 // pingLAPIAtStartup checks whether the CrowdSec LAPI can be used. A failure
-// that may resolve by itself is an [unreachableError]: no response, or a 502,
-// 503 or 504. Any other response, such as a 403 for a wrong API key, means
-// it's misconfigured.
+// that may resolve by itself is an [unreachableError]: no response, or a 429,
+// 502, 503 or 504. Any other response, such as a 403 for a wrong API key,
+// means it's misconfigured.
 func (b *Core) pingLAPIAtStartup(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, startupProbeTimeout)
 	defer cancel()
