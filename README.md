@@ -114,7 +114,7 @@ The bouncer also helps catch configuration mistakes early:
 
 - **When the config is loaded**, a malformed `appsec_url` is rejected, and a warning is logged if `appsec_url` is set but no route uses the `appsec` handler.
 - **At startup**, it checks in the background whether it can use the AppSec component (only when an `appsec` handler uses it) and, in live mode, the Local API. This doesn't delay startup.
-  - If a component responds but rejects the check, for example because of a wrong `api_key`, a wrong `appsec_url` path, or an `appsec_url` that isn't the AppSec component, an error is logged that names the settings to check. Fix these: with `appsec_fail_open` disabled, a wrong `api_key` or path makes every request the `appsec` handler checks fail, and an `appsec_url` that isn't the AppSec component may let requests through without inspection.
+  - If a component responds but rejects the check, for example because of a wrong `api_key`, a wrong `appsec_url` path, or an `appsec_url` that isn't the AppSec component, an error is logged that names the settings to check. Fix these: with `appsec_fail_open` disabled, a wrong `api_key`, a wrong path, or an `appsec_url` that isn't the AppSec component makes every request the `appsec` handler checks fail.
   - If a component can't be reached or is temporarily unavailable (429, 502, 503, 504), a warning is logged instead, as it may still be starting.
   - The Local API isn't checked this way in streaming mode, where the initial decision pull already reports it, or with `enable_hard_fails`.
 

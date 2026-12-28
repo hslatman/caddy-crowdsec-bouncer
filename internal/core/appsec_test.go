@@ -388,6 +388,14 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 	t.Cleanup(hanging.Close)
 	timeout := 500 * time.Millisecond
 
+	// declares a longer body than it sends, so reading the decision fails
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"action":`)
+	}))
+	t.Cleanup(truncated.Close)
+
 	tests := []struct {
 		name           string
 		apiURL         string
@@ -401,6 +409,9 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		{"internal error", respondWith(http.StatusInternalServerError, ""), http.StatusInternalServerError, "appsec component internal error: 500 Internal Server Error"},
 		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), http.StatusInternalServerError, "appsec component returned unexpected status: 404 Not Found"},
 		{"unexpected status", respondWith(http.StatusMethodNotAllowed, ""), http.StatusInternalServerError, "appsec component returned unexpected status: 405 Method Not Allowed"},
+		{"not appsec, page", respondWith(http.StatusOK, "<html>Welcome</html>"), http.StatusInternalServerError, "appsec component responded without a decision: 200 OK"},
+		{"not appsec, json", respondWith(http.StatusOK, `{"status":"ok"}`), http.StatusInternalServerError, "appsec component responded without a decision: 200 OK"},
+		{"truncated response", truncated.URL, http.StatusServiceUnavailable, "failed reading appsec component response: 200 OK"},
 		{"unexpected status with invalid response", respondWith(http.StatusTeapot, "not json"), http.StatusInternalServerError, "appsec component returned unexpected status: 418 I'm a teapot"},
 		{"rate limited", respondWith(http.StatusTooManyRequests, ""), http.StatusServiceUnavailable, "appsec component returned unexpected status: 429 Too Many Requests"},
 		{"proxy bad gateway", respondWith(http.StatusBadGateway, "<html>bad gateway</html>"), http.StatusServiceUnavailable, "appsec component returned unexpected status: 502 Bad Gateway"},
@@ -513,6 +524,8 @@ func Test_appsec_checkRequest_customStatus(t *testing.T) {
 		{"custom blocked code with captcha", respondWith(http.StatusNotAcceptable, `{"action":"captcha","http_status":401}`), "captcha", http.StatusUnauthorized},
 		{"custom passed code", respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), "", 0},
 		{"custom passed code without body", respondWith(http.StatusNoContent, `{"action":"allow","http_status":200}`), "", 0},
+		{"allowed without body", respondWith(http.StatusOK, ""), "", 0},
+		{"custom blocked code 200", respondWith(http.StatusOK, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
 		{"allow with unexpected status", respondWith(http.StatusTeapot, `{"action":"allow","http_status":200}`), "", 0},
 		{"custom blocked code 401", respondWith(http.StatusUnauthorized, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
 		{"custom blocked code 500", respondWith(http.StatusInternalServerError, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
@@ -760,6 +773,7 @@ func Test_appsec_checkRequest_metrics(t *testing.T) {
 		{name: "not authenticated", apiURL: respondWith(http.StatusUnauthorized, ""), expectedCalls: 1, expectedErrors: 1},
 		{name: "internal error", apiURL: respondWith(http.StatusInternalServerError, ""), expectedCalls: 1, expectedErrors: 1},
 		{name: "wrong path", apiURL: respondWith(http.StatusNotFound, "404 page not found\n"), expectedCalls: 1, expectedErrors: 1},
+		{name: "not appsec", apiURL: respondWith(http.StatusOK, "<html>Welcome</html>"), expectedCalls: 1, expectedErrors: 1},
 		{name: "proxy unavailable", apiURL: respondWith(http.StatusServiceUnavailable, ""), expectedCalls: 1, expectedErrors: 1},
 		{name: "block with invalid response", apiURL: respondWith(http.StatusForbidden, "not json"), expectedCalls: 1, expectedErrors: 1},
 		{name: "block with truncated response", apiURL: truncated.URL, expectedCalls: 1, expectedErrors: 1},

@@ -182,21 +182,18 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return nil
-	case http.StatusForbidden:
-		decision, err := readAppSecResponse(resp)
+	if resp.StatusCode == http.StatusForbidden {
+		decision, ok, _, err := readAppSecResponse(resp)
 		if errors.Is(err, context.Canceled) {
 			return clientWentAwayError()
 		}
-		if err != nil {
+		if !ok {
 			// The AppSec component responds with 403 (its default blocked_http_code)
 			// when the request has to be blocked; only the details are missing, so
 			// the request is banned with the default status. Fail open doesn't apply:
 			// it covers an AppSec component that can't be used, not a block.
 			a.metricsProvider.IncrementTotalAppSecErrors()
-			a.logger.Error("failed parsing appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
+			a.logger.Error("no decision in appsec component response; blocking request", zap.Error(err), zap.String("appsec_url", a.apiURL))
 			return &AppSecError{Err: errors.New("appsec rule triggered"), Action: "ban", Duration: "", StatusCode: http.StatusForbidden}
 		}
 
@@ -206,12 +203,13 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	// The AppSec component sends its decision with any status, so that a custom
 	// passed_http_code or blocked_http_code is honored, also when it's a status
 	// the AppSec component uses for its own errors, such as 401 or 500. Those
-	// errors come without a body.
-	decision, err := readAppSecResponse(resp)
+	// errors come without a body. That's a 200 too, which the AppSec component
+	// sends with its decision.
+	decision, ok, empty, err := readAppSecResponse(resp)
 	if errors.Is(err, context.Canceled) {
 		return clientWentAwayError()
 	}
-	if err == nil && decision.Action != "" {
+	if ok {
 		if decision.Action == "allow" {
 			return nil
 		}
@@ -220,13 +218,22 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	}
 
 	// a custom passed_http_code that can't have a body, such as 204
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	is2xx := resp.StatusCode >= 200 && resp.StatusCode < 300
+	if is2xx && empty {
 		return nil
 	}
 
 	// Without a decision, the request wasn't checked.
 	a.metricsProvider.IncrementTotalAppSecErrors()
 	switch {
+	case is2xx && err != nil:
+		// the decision may have been cut off
+		a.logger.Error("failed reading appsec component response", zap.Error(err), zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusServiceUnavailable, fmt.Errorf("failed reading appsec component response: %s", resp.Status))
+	case is2xx:
+		// such as a web page, which means appsec_url points somewhere else
+		a.logger.Error("appsec component responded without a decision", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component responded without a decision: %s", resp.Status))
 	case resp.StatusCode == http.StatusUnauthorized:
 		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component not authenticated: %s", resp.Status))
@@ -283,21 +290,20 @@ func (a *appsec) ping(ctx context.Context) error {
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
-	responseBody, err := io.ReadAll(resp.Body)
+	_, ok, empty, err := readAppSecResponse(resp)
 	if err != nil {
 		return unreachableError{fmt.Errorf("reading appsec component response: %w", err)}
 	}
-
-	var decision appsecResponse
-	if err := json.Unmarshal(responseBody, &decision); err == nil && decision.Action != "" {
+	if ok {
 		return nil
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// The AppSec component sends its decision with a 2xx, unless it's a
 		// passed_http_code that can't have a body, such as 204. Anything else,
 		// such as a web page, means appsec_url points somewhere else, and every
-		// request would be allowed without being checked.
-		if len(bytes.TrimSpace(responseBody)) == 0 {
+		// request would fail, or be allowed without being checked with fail
+		// open enabled.
+		if empty {
 			return nil
 		}
 		return fmt.Errorf("appsec component responded without a decision: %s", resp.Status)
@@ -323,16 +329,20 @@ func clientWentAwayError() error {
 }
 
 // readAppSecResponse reads the decision the AppSec component sends in its
-// response body.
-func readAppSecResponse(resp *http.Response) (appsecResponse, error) {
-	var r appsecResponse
+// response body. ok reports whether the body holds one, and empty whether there
+// is no body, as for a passed_http_code that can't have one, such as 204. The
+// error is only for failing to read the body.
+func readAppSecResponse(resp *http.Response) (decision appsecResponse, ok, empty bool, err error) {
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return r, err
+		return decision, false, false, err
+	}
+	if len(bytes.TrimSpace(responseBody)) == 0 {
+		return decision, false, true, nil
 	}
 
-	err = json.Unmarshal(responseBody, &r)
-	return r, err
+	ok = json.Unmarshal(responseBody, &decision) == nil && decision.Action != ""
+	return decision, ok, false, nil
 }
 
 // isBodyUnreadable reports whether the request body cannot be buffered before
