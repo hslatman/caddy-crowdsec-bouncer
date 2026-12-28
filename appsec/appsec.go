@@ -59,6 +59,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("getting crowdsec app: %v", err)
 	}
 	h.crowdsec = crowdsecAppIface.(*crowdsec.CrowdSec)
+	h.crowdsec.MarkAppSecHandlerUsed()
 
 	h.logger = ctx.Logger(h)
 

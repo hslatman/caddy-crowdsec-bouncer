@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,6 +171,32 @@ func TestAppSecUnreadableBodyHasStatus(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.True(t, strings.HasPrefix(string(body), "400|reading request body for AppSec: "),
 		"the error route should see the status and message, got %q", body)
+}
+
+// TestAppSecCheckedAtStartup guards that the appsec handler marks AppSec as
+// used when it's provisioned, so that the connectivity check at startup reaches
+// the AppSec component; without a handler that uses it, AppSec isn't checked.
+// The check is told apart from other requests by the benign request it has
+// AppSec check.
+func TestAppSecCheckedAtStartup(t *testing.T) {
+	container := sharedCrowdSec(t)
+
+	var checks atomic.Int32
+	appSec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Crowdsec-Appsec-Ip") == "127.0.0.1" &&
+			r.Header.Get("X-Crowdsec-Appsec-Uri") == "/" &&
+			r.Header.Get("X-Crowdsec-Appsec-User-Agent") == "caddy-cs-bouncer" {
+			checks.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(appSec.Close)
+
+	h := testutils.NewHarness(t)
+	h.Load(t, config(t, h, container, withAppSec(appSec.URL)))
+
+	testutils.WaitFor(t, 5*time.Second, func() bool { return checks.Load() == 1 },
+		"the AppSec component should be checked at startup")
 }
 
 // TestAppSecFailOpen covers what happens when the AppSec component cannot be

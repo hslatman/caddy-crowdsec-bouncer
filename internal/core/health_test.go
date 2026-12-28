@@ -93,7 +93,7 @@ func newLiveCore(t *testing.T, apiURL, appSecURL string, shouldFailHard bool, lo
 }
 
 // newTestCore creates a Core with the given LAPI and AppSec URLs, logging to
-// logger.
+// logger. With an AppSec URL, an AppSec handler uses it.
 func newTestCore(t *testing.T, apiURL, appSecURL string, streaming, shouldFailHard bool, logger *zap.Logger) *Core {
 	t.Helper()
 
@@ -109,6 +109,10 @@ func newTestCore(t *testing.T, apiURL, appSecURL string, streaming, shouldFailHa
 		Logger:           logger,
 	})
 	require.NoError(t, err)
+
+	if appSecURL != "" {
+		b.MarkAppSecHandlerUsed()
+	}
 
 	return b
 }
@@ -225,6 +229,53 @@ func TestCore_startConnectivityProbe(t *testing.T) {
 		require.NoError(t, b.Shutdown()) // waits for the probe to finish
 
 		assert.Zero(t, logs.Len(), "unexpected warnings: %v", logs.All())
+	})
+
+	t.Run("without an AppSec handler, AppSec isn't checked", func(t *testing.T) {
+		observed, logs := observer.New(zapcore.WarnLevel)
+		lapi, lapiCount := countingServer(t, http.StatusOK, "null")
+		appSec, appSecCount := countingServer(t, http.StatusNotFound, "404 page not found\n")
+
+		b, err := New(Config{
+			APIKey:         "test-apikey",
+			APIURL:         lapi.URL + "/",
+			AppSecURL:      appSec.URL,
+			AppSecTimeout:  2 * time.Second,
+			TickerInterval: 10 * time.Second,
+			LAPITimeout:    10 * time.Second,
+			Logger:         zap.New(observed),
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, b.Init())
+		b.Run(t.Context())
+
+		// the LAPI is still checked; once it is, the probe is done
+		require.Eventually(t, func() bool { return lapiCount.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, b.Shutdown()) // waits for the probe to finish
+
+		assert.Zero(t, appSecCount.Load(), "AppSec must not be checked without a handler that uses it")
+		unused := logs.FilterMessage("appsec_url is set, but no route uses the appsec handler").All()
+		if assert.Len(t, unused, 1) {
+			assert.Equal(t, zapcore.WarnLevel, unused[0].Level)
+			assert.Equal(t, appSec.URL, unused[0].ContextMap()["appsec_url"])
+		}
+		assert.Equal(t, 1, logs.Len(), "unexpected logs: %v", logs.All())
+	})
+
+	t.Run("with an AppSec handler, there's no warning about it", func(t *testing.T) {
+		observed, logs := observer.New(zapcore.WarnLevel)
+		lapi, _ := countingServer(t, http.StatusOK, "null")
+		appSec, appSecCount := countingServer(t, http.StatusOK, `{"action":"allow","http_status":200}`)
+
+		b := newLiveCore(t, lapi.URL+"/", appSec.URL, false, zap.New(observed))
+		require.NoError(t, b.Init())
+		b.Run(t.Context())
+
+		require.Eventually(t, func() bool { return appSecCount.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, b.Shutdown())
+
+		assert.Zero(t, logs.Len(), "unexpected logs: %v", logs.All())
 	})
 
 	// the initial decision pull checks the LAPI in streaming mode

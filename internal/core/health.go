@@ -105,14 +105,20 @@ func (b *Core) logProbeFailure(component, setting string, err error, field zap.F
 // the initial decision pull already checks it: it logs and retries, or exits
 // with hard fails. In live mode with hard fails, a failed check would exit
 // Caddy through the logrus hook (see logging.go), as a failed lookup does; that
-// is left to the hard fails redesign. The AppSec component never fails startup:
-// appsec_fail_open governs what happens when it can't be used.
+// is left to the hard fails redesign. The AppSec component is only checked when
+// an AppSec handler uses it; otherwise [Core.Init] already warned that none
+// does. It never fails startup: appsec_fail_open governs what happens when it
+// can't be used.
 func (b *Core) startConnectivityProbe(ctx context.Context) {
 	b.wg.Go(func() {
 		if !b.useStreamingBouncer && !b.shouldFailHard {
 			if err := b.pingLAPIAtStartup(ctx); err != nil && ctx.Err() == nil {
 				b.logProbeFailure("CrowdSec LAPI", "api_url", err, zap.String("api_url", b.apiURL))
 			}
+		}
+
+		if !b.appSecHandlerUsed.Load() {
+			return
 		}
 
 		appSecCtx, cancel := context.WithTimeout(ctx, startupProbeTimeout)

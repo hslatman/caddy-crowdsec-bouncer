@@ -351,6 +351,16 @@ func (c *CrowdSec) IsAllowed(ctx context.Context, ip netip.Addr) (bool, *models.
 	return c.core.IsAllowed(ctx, ip, false, "")
 }
 
+// MarkAppSecHandlerUsed records that an AppSec handler uses the CrowdSec app,
+// so that AppSec is only checked at startup when something uses it. The
+// AppSec handler calls it when it's provisioned, which is before the app
+// starts.
+func (c *CrowdSec) MarkAppSecHandlerUsed() {
+	if c.core != nil {
+		c.core.MarkAppSecHandlerUsed()
+	}
+}
+
 // CheckRequest checks the incoming request against AppSec.
 func (c *CrowdSec) CheckRequest(ctx context.Context, r *http.Request) error {
 	return c.core.CheckRequest(ctx, r)
