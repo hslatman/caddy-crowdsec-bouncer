@@ -105,21 +105,21 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `lapi_timeout`          | Maximum time for a live decision lookup, and for the background periodic decision pull and metrics push. The initial decision pull gets a larger derived budget.   | `10s`                    |
 | `enable_hard_fails`     | Caddy fails to start if CrowdSec API is unreachable.                                                                                                                | `false`                  |
 | `appsec_url`            | The URL of the CrowdSec AppSec component.                                                                                                                           | `<empty>` *(disabled)*   |
-| `appsec_max_body_bytes` | Maximum request body size sent to AppSec.                                                                                                                           | `0` *(full request)*     |
+| `appsec_max_body_bytes` | Maximum request body size sent to AppSec. By default, only challenge submissions have a size limit (10 MiB).                                                        | `0`                      |
 | `appsec_timeout`        | Maximum time for request to AppSec component.                                                                                                                       | `2s`                     |
-| `appsec_fail_open`      | Ignore AppSec component connection errors.                                                                                                                          | `false`                  |
+| `appsec_fail_open`      | Allow ordinary requests on AppSec connection errors or unexpected HTTP statuses. Internal challenge endpoints never reach the upstream.                              | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
 
 #### Variables
 
 When a request is blocked, the HTTP and AppSec handlers record why in the request context, so that Caddyfile matchers and logs can tell blocks apart:
 
-| Variable                           | Description                           | Examples                          |
-|------------------------------------|---------------------------------------|-----------------------------------|
-| `{http.vars.crowdsec.module}`      | The handler that blocked the request. | `http`, `appsec`                  |
-| `{http.vars.crowdsec.remediation}` | The remediation that was applied.     | `ban`, `captcha`, `throttle`      |
-| `{http.vars.crowdsec.origin}`      | The origin of the decision            | `appsec`, `crowdsec`, `lists:foo` |
-| `{http.vars.crowdsec.duration}`    | The duration of the decision.         | `3h59m58s`                        |
+| Variable                           | Description                           | Examples                                  |
+|------------------------------------|---------------------------------------|-------------------------------------------|
+| `{http.vars.crowdsec.module}`      | The handler that blocked the request. | `http`, `appsec`                          |
+| `{http.vars.crowdsec.remediation}` | The remediation that was applied.     | `ban`, `captcha`, `throttle`, `challenge` |
+| `{http.vars.crowdsec.origin}`      | The origin of the decision            | `appsec`, `crowdsec`, `lists:foo`         |
+| `{http.vars.crowdsec.duration}`    | The duration of the decision.         | `3h59m58s`                                |
 
 ```Caddyfile
 handle_errors {
@@ -185,6 +185,18 @@ Run the Caddy server
 # with a Caddyfile
 caddy run --config Caddyfile 
 ```
+
+#### Bot Detection
+
+The AppSec HTTP Handler supports CrowdSec [bot detection](https://docs.crowdsec.net/docs/next/appsec/bot_detection/intro/) (CrowdSec v1.8.0+).
+When the AppSec component asks for a challenge, the handler relays the challenge page, its assets and the results of challenge submissions under `/crowdsec-internal/challenge/` to the client as-is, without passing the request on to the upstream.
+A `challenge` decision coming from the Local API has no challenge to serve, and is enforced as a ban instead.
+See [examples/bot-detection](examples/bot-detection) for a complete setup.
+
+Some things to keep in mind:
+
+- Challenge submissions must reach AppSec in full. Caddy returns HTTP 413 if a submission exceeds `appsec_max_body_bytes`. With no positive limit configured, submissions use CrowdSec's default of 10 MiB. Ordinary requests still follow the configured inspection limit.
+- The challenge response brings its own `Content-Security-Policy`, which replaces one set earlier in the handler chain. A `Content-Security-Policy` set by a deferred `header` directive (e.g. `header >Content-Security-Policy ...`) is applied afterwards and overrides it, which breaks the challenge.
 
 ## Demo
 

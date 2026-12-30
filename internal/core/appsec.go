@@ -37,6 +37,8 @@ func newAppSec(apiURL, apiKey string, maxBodySize int, timeout time.Duration, fa
 		logger:      logger,
 		client: &http.Client{
 			Timeout: timeout,
+			// Only the AppSec response envelope can redirect a browser.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
 				DialContext: (&net.Dialer{
@@ -57,6 +59,12 @@ func newAppSec(apiURL, apiKey string, maxBodySize int, timeout time.Duration, fa
 type appsecResponse struct {
 	Action     string `json:"action"`
 	StatusCode int    `json:"http_status"`
+
+	// The fields below are only set for the "challenge" action, and describe
+	// the response to relay to the client as-is.
+	UserBodyContent string              `json:"user_body_content"`
+	UserHeaders     map[string][]string `json:"user_headers"`
+	UserCookies     []string            `json:"user_cookies"`
 }
 
 // hopByHopHeaders are connection-specific headers that must not be forwarded to
@@ -86,21 +94,33 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		return errors.New("could not retrieve netip.Addr from context")
 	}
 
+	// Challenge proofs are finite even when HTTP/2 omits Content-Length.
+	submission := r.Method == http.MethodPost && r.URL.Path == "/crowdsec-internal/challenge/submit"
 	var method = http.MethodGet
 	var body io.ReadCloser = http.NoBody
 	var contentLength = 0
 	switch {
-	case isBodyUnreadable(r):
+	case isBodyUnreadable(r) && !submission:
 		a.logger.Warn("dropping request body from AppSec check as it can't be buffered")
 	case r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0:
-		// a non-positive maxBodySize means no limit; only cap the read when set
 		bodyReader := io.Reader(r.Body)
-		if a.maxBodySize > 0 {
+		if submission {
+			// A proof must reach AppSec in full. Ordinary requests allow prefixes.
+			limit := a.maxBodySize
+			if limit <= 0 {
+				limit = 10 << 20 // CrowdSec's default of 10 MiB
+			}
+			bodyReader = http.MaxBytesReader(nil, r.Body, int64(limit))
+		} else if a.maxBodySize > 0 {
 			bodyReader = io.LimitReader(r.Body, int64(a.maxBodySize))
 		}
 
 		data, err := io.ReadAll(bodyReader)
 		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if submission && errors.As(err, &tooLarge) {
+				return &AppSecError{Err: err, Action: "ban", StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			return err
 		}
 
@@ -181,24 +201,78 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 	case 403:
 		responseBody, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return err
+			return appsecBan(err)
 		}
 
 		var r appsecResponse
 		if err := json.Unmarshal(responseBody, &r); err != nil {
-			return err
+			return appsecBan(err)
+		}
+		if r.Action == "" || (r.StatusCode != 0 && (r.StatusCode < 200 || r.StatusCode > 599)) {
+			return appsecBan(errors.New("invalid appsec response"))
+		}
+
+		if r.Action == "challenge" {
+			return a.challengeError(r)
 		}
 
 		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
-	case 404:
-		a.logger.Error("appsec component endpoint not found", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return nil
 	case 500:
 		a.logger.Error("appsec component internal error", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(fmt.Errorf("appsec component internal error: %s", resp.Status))
 	default:
 		a.logger.Error("appsec component returned unsupported status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
-		return nil
+		return a.failOpenOrErr(fmt.Errorf("appsec component returned unsupported status: %s", resp.Status))
+	}
+}
+
+func appsecBan(err error) *AppSecError {
+	return &AppSecError{Err: err, Action: "ban", StatusCode: http.StatusForbidden}
+}
+
+// challengeError turns a "challenge" response from the AppSec component into an
+// [AppSecError] carrying the response to relay to the client. A challenge
+// without content can't be rendered, so it falls back to a ban, as required by
+// the challenge protocol (https://docs.crowdsec.net/docs/next/appsec/bot_detection/challenge_protocol/).
+func (a *appsec) challengeError(r appsecResponse) error {
+	if r.UserBodyContent == "" || r.StatusCode == http.StatusNoContent || r.StatusCode == http.StatusResetContent || r.StatusCode == http.StatusNotModified {
+		a.logger.Warn("appsec challenge cannot be served, falling back to ban")
+		return appsecBan(errors.New("unusable appsec challenge"))
+	}
+
+	statusCode := r.StatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+
+	// Framing headers describe the AppSec component's response, not the one
+	// relayed to the client, so they're dropped and left to the server to set.
+	headers := make(http.Header, len(r.UserHeaders))
+	for key, values := range r.UserHeaders {
+		key = http.CanonicalHeaderKey(key)
+		headers[key] = append(headers[key], values...)
+	}
+	// Connection can name additional fields to drop.
+	for _, value := range headers.Values("Connection") {
+		for token := range strings.SplitSeq(value, ",") {
+			headers.Del(strings.TrimSpace(token))
+		}
+	}
+	for key := range hopByHopHeaders {
+		headers.Del(key)
+	}
+	headers.Del("Content-Length")
+
+	return &AppSecError{
+		Err:        errors.New("appsec challenge requested"),
+		Action:     "challenge",
+		StatusCode: statusCode,
+		Challenge: &Challenge{
+			StatusCode: statusCode,
+			Headers:    headers,
+			Cookies:    r.UserCookies,
+			Body:       r.UserBodyContent,
+		},
 	}
 }
 
