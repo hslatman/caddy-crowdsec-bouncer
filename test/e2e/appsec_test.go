@@ -199,6 +199,33 @@ func TestAppSecCheckedAtStartup(t *testing.T) {
 		"the AppSec component should be checked at startup")
 }
 
+// TestAppSecHandlerWithoutURL guards that a config in which a route uses the
+// appsec handler while appsec_url is empty, such as when it's an environment
+// variable that isn't set, is rejected with fail open disabled: the handler
+// would let every request through without AppSec checking it. With fail open
+// enabled, that's what's asked for, so the config is loaded.
+func TestAppSecHandlerWithoutURL(t *testing.T) {
+	container := sharedCrowdSec(t)
+
+	t.Run("fail closed rejects the config", func(t *testing.T) {
+		h := testutils.NewHarness(t)
+
+		err := h.LoadExpectingError(t, config(t, h, container,
+			withAppSec("{env.CADDY_CROWDSEC_E2E_UNSET_APPSEC_URL}")))
+		assert.ErrorContains(t, err, "a route uses the appsec handler, but appsec_url is empty")
+	})
+
+	t.Run("fail open lets requests through", func(t *testing.T) {
+		h := testutils.NewHarness(t)
+		h.Load(t, config(t, h, container,
+			withAppSec("{env.CADDY_CROWDSEC_E2E_UNSET_APPSEC_URL}"), withAppSecFailOpen(true)))
+
+		resp, body := h.Get(t, "/", testutils.NextTestIP(t))
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, allowedBody, body)
+	})
+}
+
 // TestAppSecFailOpen covers what happens when the AppSec component cannot be
 // reached at all.
 //

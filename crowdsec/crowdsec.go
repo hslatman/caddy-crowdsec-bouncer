@@ -89,7 +89,8 @@ type CrowdSec struct {
 	// module to be emitted at Caddy's /metrics endpoint.
 	EnableCaddyMetrics *bool `json:"enable_caddy_metrics,omitempty"`
 	// AppSecUrl is the URL of the AppSec component served by your
-	// CrowdSec installation. Disabled by default.
+	// CrowdSec installation. Disabled by default. It's required when a
+	// route uses the appsec handler, unless AppSecFailOpen is enabled.
 	AppSecUrl string `json:"appsec_url,omitempty"`
 	// AppSecMaxBodySize is the maximum number of request body bytes that
 	// will be sent to your AppSec component.
@@ -107,7 +108,9 @@ type CrowdSec struct {
 	// handle_errors routes can respond to: 503 when the AppSec component
 	// is temporarily unavailable (unreachable, timed out, or a 429, 502,
 	// 503 or 504), 500 otherwise. A block is always enforced, also when its
-	// response can't be parsed.
+	// response can't be parsed. It also allows a route to use the appsec
+	// handler while AppSecUrl is empty, in which case requests aren't
+	// checked at all; when false, such a config is rejected.
 	AppSecFailOpen *bool `json:"appsec_fail_open,omitempty"`
 	// LAPITimeout is the maximum time to wait for a response from the
 	// CrowdSec Local API. Defaults to 10s. It applies to delta decision
@@ -356,12 +359,21 @@ func (c *CrowdSec) IsAllowed(ctx context.Context, ip netip.Addr) (bool, *models.
 // so that AppSec is only checked at startup when something uses it. The
 // AppSec handler calls it when it's provisioned, which is before the app
 // starts, and after the app is provisioned, as it gets the app through
-// [caddy.Context.App]. It returns an error when the app isn't provisioned.
+// [caddy.Context.App]. It returns an error when the app isn't provisioned, or
+// when appsec_url is empty with fail open disabled, which fails provisioning
+// of the handler, so that the config is rejected.
 func (c *CrowdSec) MarkAppSecHandlerUsed() error {
 	if c.core == nil {
 		// a bug: without it, AppSec wouldn't be checked at startup, and a
 		// misleading warning that no route uses the handler would be logged
 		return errors.New("crowdsec app not provisioned")
+	}
+	if c.AppSecUrl == "" && !c.isAppSecFailOpenEnabled() {
+		// The handler would let every request through without checking it,
+		// which is what fail open is for. It's likely a mistake, such as an
+		// environment variable that isn't set, as placeholders in appsec_url
+		// are replaced when the app is provisioned.
+		return errors.New("a route uses the appsec handler, but appsec_url is empty; set appsec_url, or enable appsec_fail_open to let requests through without AppSec checking them")
 	}
 	c.core.MarkAppSecHandlerUsed()
 

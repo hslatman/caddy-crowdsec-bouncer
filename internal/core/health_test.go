@@ -283,7 +283,8 @@ func TestCore_startConnectivityProbe(t *testing.T) {
 	})
 
 	// such as when appsec_url is a placeholder for an environment variable that
-	// isn't set
+	// isn't set; with fail open disabled, the crowdsec app rejects the config
+	// before the Core starts
 	t.Run("with an AppSec handler, but without appsec_url, there's a warning", func(t *testing.T) {
 		observed, logs := observer.New(zapcore.WarnLevel)
 		lapi, lapiCount := countingServer(t, http.StatusOK, "null")

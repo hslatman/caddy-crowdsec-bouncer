@@ -60,7 +60,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 	h.crowdsec = crowdsecAppIface.(*crowdsec.CrowdSec)
 	if err := h.crowdsec.MarkAppSecHandlerUsed(); err != nil {
-		return fmt.Errorf("marking crowdsec app as used by appsec handler: %w", err)
+		return err // Caddy adds the module, as in "provision http.handlers.appsec: ..."
 	}
 
 	h.logger = ctx.Logger(h)

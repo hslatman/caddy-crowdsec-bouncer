@@ -453,4 +453,48 @@ func TestCrowdSec_MarkAppSecHandlerUsed(t *testing.T) {
 		c := &CrowdSec{}
 		assert.Error(t, c.MarkAppSecHandlerUsed())
 	})
+
+	// Without appsec_url, the appsec handler lets every request through without
+	// checking it, which is only allowed with fail open enabled.
+	tests := []struct {
+		name    string
+		config  string
+		wantErr bool
+	}{
+		{
+			name:   "ok/appsec-url",
+			config: `{"api_key": "test-key", "appsec_url": "http://localhost:7422"}`,
+		},
+		{
+			name:    "fail/appsec-url-empty",
+			config:  `{"api_key": "test-key"}`,
+			wantErr: true,
+		},
+		{
+			name:    "fail/appsec-url-from-unset-env",
+			config:  `{"api_key": "test-key", "appsec_url": "{env.CADDY_CROWDSEC_TEST_UNSET_APPSEC_URL}"}`,
+			wantErr: true,
+		},
+		{
+			name:   "ok/appsec-url-empty-with-fail-open",
+			config: `{"api_key": "test-key", "appsec_fail_open": true}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c CrowdSec
+			require.NoError(t, json.Unmarshal([]byte(tt.config), &c))
+
+			ctx, _ := caddy.NewContext(caddy.Context{Context: t.Context()})
+			require.NoError(t, c.Provision(ctx))
+
+			err := c.MarkAppSecHandlerUsed()
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "a route uses the appsec handler, but appsec_url is empty")
+				return
+			}
+
+			assert.NoError(t, err)
+		})
+	}
 }
