@@ -93,5 +93,17 @@ func NewAPIClient(urlstr string, apiKey string, userAgent string, caPath string,
 		})
 	}
 
+	// The LAPI doesn't redirect, so a redirect is returned as the response, which
+	// the CrowdSec client reports as an error with its status. Following it
+	// would send the API key, which the CrowdSec client adds to every request it
+	// sends, to wherever the redirect points, also to another host or over plain
+	// HTTP. Without credentials, client is nil, and the CrowdSec client creates
+	// its own.
+	if client != nil {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+
 	return apiclient.NewDefaultClient(apiURL, "v1", userAgent, client)
 }
