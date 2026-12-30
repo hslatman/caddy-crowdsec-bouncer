@@ -312,7 +312,10 @@ func (a *appsec) ping(ctx context.Context) error {
 		return unreachableError{fmt.Errorf("appsec component temporarily unavailable: %s", resp.Status)}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("appsec component not authenticated: %s", resp.Status)
+		// The AppSec component also responds with 401 when it can't reach the
+		// LAPI to check an API key it hasn't cached yet. That's not necessarily
+		// temporary, and every request it checks fails until it can.
+		return fmt.Errorf("appsec component not authenticated: %s; the api_key is wrong, or the AppSec component can't reach the CrowdSec LAPI to check it", resp.Status)
 	}
 
 	return fmt.Errorf("appsec component returned unexpected status: %s", resp.Status)

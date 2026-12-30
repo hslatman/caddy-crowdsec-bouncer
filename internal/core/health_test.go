@@ -62,7 +62,7 @@ func Test_appsec_ping(t *testing.T) {
 		{"proxy unavailable", respondWith(http.StatusServiceUnavailable, ""), "appsec component temporarily unavailable: 503 Service Unavailable", true},
 		{"proxy timeout", respondWith(http.StatusGatewayTimeout, ""), "appsec component temporarily unavailable: 504 Gateway Timeout", true},
 		{"invalid URL", "http://[::1", "invalid appsec component URL", false},
-		{"not authenticated", respondWith(http.StatusUnauthorized, ""), "appsec component not authenticated: 401 Unauthorized", false},
+		{"not authenticated", respondWith(http.StatusUnauthorized, ""), "appsec component not authenticated: 401 Unauthorized; the api_key is wrong, or the AppSec component can't reach the CrowdSec LAPI to check it", false},
 		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), "appsec component returned unexpected status: 404 Not Found", false},
 		{"internal error", respondWith(http.StatusInternalServerError, ""), "appsec component returned unexpected status: 500 Internal Server Error", false},
 		{"block with invalid response", respondWith(http.StatusForbidden, "not json"), "appsec component returned unexpected status: 403 Forbidden", false},
