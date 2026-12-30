@@ -16,6 +16,22 @@ type LiveBouncer struct {
 	timeout         time.Duration
 }
 
+// StatusError is returned by [LiveBouncer.Get] when the LAPI responded, but
+// not with decisions, such as with a 403 for a wrong API key. It keeps the
+// status, which the error of the CrowdSec client doesn't carry.
+type StatusError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *StatusError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *StatusError) Unwrap() error {
+	return e.Err
+}
+
 func NewLiveBouncer(a *apiclient.ApiClient, m *metrics.Provider, timeout time.Duration) *LiveBouncer {
 	return &LiveBouncer{
 		apiClient:       a,
@@ -48,6 +64,7 @@ func (b *LiveBouncer) Get(ctx context.Context, value, method string) (*models.Ge
 		b.metricsProvider.IncrementTotalBouncerErrors(mode)
 		if resp != nil && resp.Response != nil {
 			_ = resp.Response.Body.Close()
+			return &models.GetDecisionsResponse{}, &StatusError{StatusCode: resp.Response.StatusCode, Err: err}
 		}
 		return &models.GetDecisionsResponse{}, err
 	}

@@ -86,8 +86,8 @@ func withEcho() option {
 	}
 }
 
-// withErrorPage serves body for any error produced by the handler chain. Only
-// meaningful together with withCaddyError.
+// withErrorPage serves body for any error produced by the handler chain. A
+// block is such an error only together with withCaddyError.
 func withErrorPage(body string) option {
 	return func(b *builder) {
 		b.errorRoutes = []any{

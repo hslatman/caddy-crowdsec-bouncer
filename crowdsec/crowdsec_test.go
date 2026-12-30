@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,6 +151,60 @@ func TestCrowdSecValidates(t *testing.T) {
 			}`,
 			wantErr: true,
 		},
+		{
+			name: "ok/appsec-url",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "http://localhost:7422"
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "ok/appsec-url-with-path",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "https://appsec.example.com:7422/check"
+			}`,
+			wantErr: false,
+		},
+		{
+			name: "fail/appsec-url-unparseable",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "http://[::1"
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "fail/appsec-url-without-scheme",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "localhost:7422"
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "fail/appsec-url-unsupported-scheme",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "ftp://localhost:7422"
+			}`,
+			wantErr: true,
+		},
+		{
+			name: "fail/appsec-url-without-host",
+			config: `{
+				"api_url": "http://localhost:8080",
+				"api_key": "test-key",
+				"appsec_url": "http:///path"
+			}`,
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,9 +229,13 @@ func TestCrowdSecValidates(t *testing.T) {
 
 func TestCrowdSecStreamingBouncerRuntime(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent()) // ignore current ones; they're deep in the Caddy stack
-	requestCount := 0
+	var requestCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount += 1
+		// the connectivity check at startup runs in the background, so it's not
+		// counted; it may not have run before the bouncer stops
+		if r.URL.Query().Get("ip") != "127.0.0.255" {
+			requestCount.Add(1)
+		}
 		w.WriteHeader(200) // just accept any request
 		w.Write(nil)       // nolint
 	}))
@@ -228,14 +287,18 @@ func TestCrowdSecStreamingBouncerRuntime(t *testing.T) {
 	wg.Wait()
 
 	// expect a single request to have been performed
-	assert.Equal(t, 1, requestCount)
+	assert.Equal(t, int32(1), requestCount.Load())
 }
 
 func TestCrowdSecliveBouncerRuntime(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent()) // ignore current ones; they're deep in the Caddy stack
-	requestCount := 0
+	var requestCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount += 1
+		// the connectivity check at startup runs in the background, so it's not
+		// counted; it may not have run before the bouncer stops
+		if r.URL.Query().Get("ip") != "127.0.0.255" {
+			requestCount.Add(1)
+		}
 		w.WriteHeader(200) // just accept any request
 		w.Write(nil)       // nolint
 	}))
@@ -277,7 +340,7 @@ func TestCrowdSecliveBouncerRuntime(t *testing.T) {
 	require.NoError(t, err)
 
 	// expect a single request to have been performed
-	assert.Equal(t, 1, requestCount)
+	assert.Equal(t, int32(1), requestCount.Load())
 }
 
 type fakeDockerProxyModule struct{}
@@ -383,4 +446,55 @@ func TestCrowdSecLAPITimeout(t *testing.T) {
 		c := &CrowdSec{}
 		require.NoError(t, c.validateLAPITimeout())
 	})
+}
+
+func TestCrowdSec_MarkAppSecHandlerUsed(t *testing.T) {
+	t.Run("fails-before-provisioning", func(t *testing.T) {
+		c := &CrowdSec{}
+		assert.Error(t, c.MarkAppSecHandlerUsed())
+	})
+
+	// Without appsec_url, the appsec handler lets every request through without
+	// checking it, which is only allowed with fail open enabled.
+	tests := []struct {
+		name    string
+		config  string
+		wantErr bool
+	}{
+		{
+			name:   "ok/appsec-url",
+			config: `{"api_key": "test-key", "appsec_url": "http://localhost:7422"}`,
+		},
+		{
+			name:    "fail/appsec-url-empty",
+			config:  `{"api_key": "test-key"}`,
+			wantErr: true,
+		},
+		{
+			name:    "fail/appsec-url-from-unset-env",
+			config:  `{"api_key": "test-key", "appsec_url": "{env.CADDY_CROWDSEC_TEST_UNSET_APPSEC_URL}"}`,
+			wantErr: true,
+		},
+		{
+			name:   "ok/appsec-url-empty-with-fail-open",
+			config: `{"api_key": "test-key", "appsec_fail_open": true}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var c CrowdSec
+			require.NoError(t, json.Unmarshal([]byte(tt.config), &c))
+
+			ctx, _ := caddy.NewContext(caddy.Context{Context: t.Context()})
+			require.NoError(t, c.Provision(ctx))
+
+			err := c.MarkAppSecHandlerUsed()
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "a route uses the appsec handler, but appsec_url is empty")
+				return
+			}
+
+			assert.NoError(t, err)
+		})
+	}
 }

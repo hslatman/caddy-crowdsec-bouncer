@@ -75,6 +75,11 @@ type Core struct {
 	populated           atomic.Bool
 	warnUnpopulatedOnce sync.Once
 
+	// appSecHandlerUsed reports whether an AppSec handler in the config uses
+	// this Core. Handlers are provisioned before any app starts, so it's set
+	// by the time Init and Run are called.
+	appSecHandlerUsed atomic.Bool
+
 	ctx       context.Context
 	started   bool
 	stopped   bool
@@ -221,6 +226,8 @@ func (b *Core) Run(ctx context.Context) {
 	b.startedAt = time.Now()
 	b.logger.Info("started", b.zapField())
 
+	b.startConnectivityProbe(b.ctx)
+
 	// when using the live bouncer only the metrics provider needs
 	// to be initialized. Return early without starting other processes.
 	if !b.useStreamingBouncer {
@@ -294,6 +301,12 @@ func (b *Core) isAllowed(ctx context.Context, ip netip.Addr, forceLive bool, met
 	isAllowed = true
 
 	return isAllowed, nil, nil
+}
+
+// MarkAppSecHandlerUsed records that an AppSec handler uses this Core. It's
+// called when the handler is provisioned.
+func (b *Core) MarkAppSecHandlerUsed() {
+	b.appSecHandlerUsed.Store(true)
 }
 
 func (b *Core) CheckRequest(ctx context.Context, r *http.Request) error {

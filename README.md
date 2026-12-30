@@ -104,11 +104,20 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 | `ticker_interval`       | Interval for pulling decisions from the Local API.                                                                                                                  | `60s`                    |
 | `lapi_timeout`          | Maximum time for a live decision lookup, and for the background periodic decision pull and metrics push. The initial decision pull gets a larger derived budget.   | `10s`                    |
 | `enable_hard_fails`     | Caddy fails to start if CrowdSec API is unreachable.                                                                                                                | `false`                  |
-| `appsec_url`            | The URL of the CrowdSec AppSec component.                                                                                                                           | `<empty>` *(disabled)*   |
+| `appsec_url`            | The URL of the CrowdSec AppSec component. Required when a route uses the `appsec` handler, unless `appsec_fail_open` is enabled.                                    | `<empty>` *(disabled)*   |
 | `appsec_max_body_bytes` | Maximum request body size sent to AppSec.                                                                                                                           | `0` *(full request)*     |
 | `appsec_timeout`        | Maximum time for request to AppSec component.                                                                                                                       | `2s`                     |
-| `appsec_fail_open`      | Ignore AppSec component connection errors.                                                                                                                          | `false`                  |
+| `appsec_fail_open`      | Allow requests when the AppSec component is unreachable, times out, or errors (401, 404, 500, ...). Otherwise a Caddy error (503, 500). Blocks are always enforced. | `false`                  |
 | `enable_caddy_error`    | Propagates decisions as Caddy errors to allow custom error pages. **Warning:** Ensure `handle_errors` routes are strictly static to avoid resource exhaustion (DoS).| `false`                  |
+
+The bouncer also helps catch configuration mistakes early:
+
+- **When the config is loaded**, also by `caddy validate`, a malformed `appsec_url` is rejected. So is an empty `appsec_url` when a route uses the `appsec` handler, such as when it's an environment variable that isn't set, as the handler would let every request through without checking it. With `appsec_fail_open` enabled, that's allowed, with a warning when the config is started.
+- **When the config is started**, a warning is logged if `appsec_url` is set but no route uses the `appsec` handler. `caddy validate` doesn't start the config, so it doesn't log this.
+- **At startup**, it checks in the background whether it can use the AppSec component (only when an `appsec` handler uses it) and, in live mode, the Local API. This doesn't delay startup.
+  - If a component responds but rejects the check, for example because of a wrong `api_key`, a wrong `appsec_url` path, or an `appsec_url` that isn't the AppSec component, an error is logged that names the settings to check. Fix these: with `appsec_fail_open` disabled, a wrong `api_key`, a wrong path, or an `appsec_url` that isn't the AppSec component makes every request the `appsec` handler checks fail. The AppSec component also rejects the `api_key` when it can't reach the Local API to check it, so the error mentions that too.
+  - If a component can't be reached or is temporarily unavailable (429, 502, 503, 504), a warning is logged instead, as it may still be starting.
+  - The Local API isn't checked this way in streaming mode, where the initial decision pull already reports it, or with `enable_hard_fails`.
 
 #### Variables
 
