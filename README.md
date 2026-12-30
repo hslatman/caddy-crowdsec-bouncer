@@ -112,7 +112,8 @@ Configuration using a Caddyfile is supported for HTTP handlers and Layer 4 match
 
 The bouncer also helps catch configuration mistakes early:
 
-- **When the config is loaded**, a malformed `appsec_url` is rejected, and a warning is logged if `appsec_url` is set but no route uses the `appsec` handler.
+- **When the config is loaded**, also by `caddy validate`, a malformed `appsec_url` is rejected.
+- **When the config is started**, a warning is logged if `appsec_url` is set but no route uses the `appsec` handler. `caddy validate` doesn't start the config, so it doesn't log this.
 - **At startup**, it checks in the background whether it can use the AppSec component (only when an `appsec` handler uses it) and, in live mode, the Local API. This doesn't delay startup.
   - If a component responds but rejects the check, for example because of a wrong `api_key`, a wrong `appsec_url` path, or an `appsec_url` that isn't the AppSec component, an error is logged that names the settings to check. Fix these: with `appsec_fail_open` disabled, a wrong `api_key`, a wrong path, or an `appsec_url` that isn't the AppSec component makes every request the `appsec` handler checks fail.
   - If a component can't be reached or is temporarily unavailable (429, 502, 503, 504), a warning is logged instead, as it may still be starting.
