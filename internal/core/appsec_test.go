@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -666,6 +667,39 @@ func Test_appsec_checkRequest_missingIP(t *testing.T) {
 		require.Truef(t, ok, "expected a caddyhttp.HandlerError with fail open %t, got %T: %v", failOpen, err, err)
 		assert.Equal(t, http.StatusInternalServerError, handlerErr.StatusCode)
 	}
+}
+
+// Test_appsec_checkRequest_doesntFollowRedirects verifies that a redirect from
+// the AppSec component isn't followed, but is an unexpected status. The AppSec
+// component doesn't redirect, and following one would send the API key to
+// wherever it points, also to another host.
+func Test_appsec_checkRequest_doesntFollowRedirects(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+
+	ctx := newCaddyVarsContext(t.Context())
+	caddyhttp.SetVar(ctx, caddyhttp.ClientIPVarKey, "10.0.0.10")
+	ctx, _ = httputils.EnsureIP(ctx)
+
+	var redirected atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected.Store(true)
+		_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
+	}))
+	t.Cleanup(target.Close)
+
+	redirecting := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	t.Cleanup(redirecting.Close)
+
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/path", http.NoBody)
+
+	a := newAppSec(redirecting.URL, "test-apikey", 0, 2*time.Second, false, logger, &metrics.Provider{})
+	err := a.checkRequest(ctx, r)
+
+	handlerErr, ok := err.(caddyhttp.HandlerError)
+	require.Truef(t, ok, "expected a caddyhttp.HandlerError, got %T: %v", err, err)
+	assert.Equal(t, http.StatusInternalServerError, handlerErr.StatusCode)
+	assert.ErrorContains(t, err, "appsec component returned unexpected status: 302 Found")
+	assert.False(t, redirected.Load(), "the redirect must not be followed")
 }
 
 // cancelAfterRoundTrip cancels the request context as soon as the response

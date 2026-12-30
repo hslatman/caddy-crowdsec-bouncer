@@ -39,6 +39,13 @@ func newAppSec(apiURL, apiKey string, maxBodySize int, timeout time.Duration, fa
 		logger:      logger,
 		client: &http.Client{
 			Timeout: timeout,
+			// The AppSec component doesn't redirect, so a redirect is an
+			// unexpected status, as for a wrong path. Following it would send the
+			// API key in X-Crowdsec-Appsec-Api-Key to wherever it points, also to
+			// another host, and drop the request body for a 301, 302 or 303.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
 				DialContext: (&net.Dialer{

@@ -41,6 +41,10 @@ func Test_appsec_ping(t *testing.T) {
 	unreachable := httptest.NewServer(http.NotFoundHandler())
 	unreachable.Close()
 
+	// the redirect isn't followed, so where it points doesn't matter
+	redirecting := httptest.NewServer(http.RedirectHandler(respondWith(http.StatusOK, `{"action":"allow","http_status":200}`), http.StatusFound))
+	t.Cleanup(redirecting.Close)
+
 	tests := []struct {
 		name        string
 		apiURL      string
@@ -64,6 +68,7 @@ func Test_appsec_ping(t *testing.T) {
 		{"invalid URL", "http://[::1", "invalid appsec component URL", false},
 		{"not authenticated", respondWith(http.StatusUnauthorized, ""), "appsec component not authenticated: 401 Unauthorized; the api_key is wrong, or the AppSec component can't reach the CrowdSec LAPI to check it", false},
 		{"wrong path", respondWith(http.StatusNotFound, "404 page not found\n"), "appsec component returned unexpected status: 404 Not Found", false},
+		{"redirect", redirecting.URL, "appsec component returned unexpected status: 302 Found", false},
 		{"internal error", respondWith(http.StatusInternalServerError, ""), "appsec component returned unexpected status: 500 Internal Server Error", false},
 		{"block with invalid response", respondWith(http.StatusForbidden, "not json"), "appsec component returned unexpected status: 403 Forbidden", false},
 	}
