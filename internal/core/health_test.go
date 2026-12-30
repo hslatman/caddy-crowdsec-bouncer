@@ -277,6 +277,28 @@ func TestCore_startConnectivityProbe(t *testing.T) {
 		assert.Equal(t, 1, logs.Len(), "unexpected logs: %v", logs.All())
 	})
 
+	// such as when appsec_url is a placeholder for an environment variable that
+	// isn't set
+	t.Run("with an AppSec handler, but without appsec_url, there's a warning", func(t *testing.T) {
+		observed, logs := observer.New(zapcore.WarnLevel)
+		lapi, lapiCount := countingServer(t, http.StatusOK, "null")
+
+		b := newLiveCore(t, lapi.URL+"/", "", false, zap.New(observed))
+		b.MarkAppSecHandlerUsed()
+		require.NoError(t, b.Init())
+		b.Run(t.Context())
+
+		// once the LAPI is checked, the probe is done
+		require.Eventually(t, func() bool { return lapiCount.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, b.Shutdown()) // waits for the probe to finish
+
+		unset := logs.FilterMessage("a route uses the appsec handler, but appsec_url is empty; requests aren't inspected by AppSec").All()
+		if assert.Len(t, unset, 1) {
+			assert.Equal(t, zapcore.WarnLevel, unset[0].Level)
+		}
+		assert.Equal(t, 1, logs.Len(), "unexpected logs: %v", logs.All())
+	})
+
 	t.Run("with an AppSec handler, there's no warning about it", func(t *testing.T) {
 		observed, logs := observer.New(zapcore.WarnLevel)
 		lapi, _ := countingServer(t, http.StatusOK, "null")

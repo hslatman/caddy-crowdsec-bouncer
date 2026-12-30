@@ -414,6 +414,11 @@ func bodyReadError(ctx context.Context, err error) error {
 
 func (b *Core) logAppSecStatus() {
 	switch {
+	case b.appsec.apiURL == "" && b.appSecHandlerUsed.Load():
+		// such as when appsec_url is a placeholder for an environment variable
+		// that isn't set; the appsec handler then lets every request through
+		// without checking it, also with fail open disabled
+		b.logger.Warn("a route uses the appsec handler, but appsec_url is empty; requests aren't inspected by AppSec")
 	case b.appsec.apiURL == "":
 		b.logger.Info("appsec disabled")
 	case !b.appSecHandlerUsed.Load():
