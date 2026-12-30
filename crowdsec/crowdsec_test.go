@@ -449,8 +449,8 @@ func TestCrowdSecLAPITimeout(t *testing.T) {
 }
 
 func TestCrowdSec_MarkAppSecHandlerUsed(t *testing.T) {
-	t.Run("panics-before-provisioning", func(t *testing.T) {
+	t.Run("fails-before-provisioning", func(t *testing.T) {
 		c := &CrowdSec{}
-		assert.Panics(t, c.MarkAppSecHandlerUsed)
+		assert.Error(t, c.MarkAppSecHandlerUsed())
 	})
 }

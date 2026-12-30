@@ -356,14 +356,16 @@ func (c *CrowdSec) IsAllowed(ctx context.Context, ip netip.Addr) (bool, *models.
 // so that AppSec is only checked at startup when something uses it. The
 // AppSec handler calls it when it's provisioned, which is before the app
 // starts, and after the app is provisioned, as it gets the app through
-// [caddy.Context.App].
-func (c *CrowdSec) MarkAppSecHandlerUsed() {
+// [caddy.Context.App]. It returns an error when the app isn't provisioned.
+func (c *CrowdSec) MarkAppSecHandlerUsed() error {
 	if c.core == nil {
 		// a bug: without it, AppSec wouldn't be checked at startup, and a
 		// misleading warning that no route uses the handler would be logged
-		panic("crowdsec: MarkAppSecHandlerUsed called before the app was provisioned")
+		return errors.New("crowdsec app not provisioned")
 	}
 	c.core.MarkAppSecHandlerUsed()
+
+	return nil
 }
 
 // CheckRequest checks the incoming request against AppSec.
