@@ -54,6 +54,7 @@ func Test_appsec_ping(t *testing.T) {
 		{"custom passed code with decision", respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), "", false},
 		{"not appsec, page", respondWith(http.StatusOK, "<html>Welcome</html>"), "appsec component responded without a decision: 200 OK", false},
 		{"not appsec, json", respondWith(http.StatusOK, `{"status":"ok"}`), "appsec component responded without a decision: 200 OK", false},
+		{"not appsec, empty", respondWith(http.StatusOK, ""), "appsec component responded without a decision: 200 OK", false},
 		{"custom blocked code", respondWith(http.StatusTeapot, `{"action":"ban","http_status":403}`), "", false},
 		{"unreachable", unreachable.URL, "appsec component unavailable", true},
 		{"rate limited", respondWith(http.StatusTooManyRequests, ""), "appsec component temporarily unavailable: 429 Too Many Requests", true},

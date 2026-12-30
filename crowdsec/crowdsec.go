@@ -101,8 +101,8 @@ type CrowdSec struct {
 	// AppSecFailOpen indicates whether requests should be allowed
 	// through when the AppSec component can't decide on them: it's
 	// unreachable, times out, or responds without a decision (such as a
-	// 401, a 500, a 404 for a wrong path, or a 200 with a web page from
-	// something that isn't the AppSec component). When
+	// 401, a 500, a 404 for a wrong path, or a 200 with a web page or
+	// without a body from something that isn't the AppSec component). When
 	// false (the default), such requests fail with a Caddy error that
 	// handle_errors routes can respond to: 503 when the AppSec component
 	// is temporarily unavailable (unreachable, timed out, or a 429, 502,

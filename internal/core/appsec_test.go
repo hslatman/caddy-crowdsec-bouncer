@@ -137,6 +137,8 @@ func Test_appsec_checkRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := http.NewServeMux()
 			h.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				defer func() { _, _ = io.WriteString(w, `{"action":"allow","http_status":200}`) }()
+
 				assert.Equal(t, "caddy-cs-bouncer", r.Header.Get("User-Agent"))
 				assert.Equal(t, "test-appsec", r.Header.Get("X-Crowdsec-Appsec-User-Agent"))
 				assert.Equal(t, "10.0.0.10", r.Header.Get("X-Crowdsec-Appsec-Ip"))
@@ -209,8 +211,9 @@ func Test_appsec_checkRequest_stripsHopByHopHeaders(t *testing.T) {
 
 	var received http.Header
 	h := http.NewServeMux()
-	h.HandleFunc("/", func(_ http.ResponseWriter, req *http.Request) {
+	h.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
 		received = req.Header.Clone()
+		_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
 	})
 
 	s := httptest.NewServer(h)
@@ -256,8 +259,9 @@ func Test_appsec_checkRequest_forwardsOriginFormURI(t *testing.T) {
 
 			var received string
 			h := http.NewServeMux()
-			h.HandleFunc("/", func(_ http.ResponseWriter, req *http.Request) {
+			h.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
 				received = req.Header.Get("X-Crowdsec-Appsec-Uri")
+				_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
 			})
 
 			s := httptest.NewServer(h)
@@ -411,6 +415,7 @@ func Test_appsec_checkRequest_failClosedHandlerError(t *testing.T) {
 		{"unexpected status", respondWith(http.StatusMethodNotAllowed, ""), http.StatusInternalServerError, "appsec component returned unexpected status: 405 Method Not Allowed"},
 		{"not appsec, page", respondWith(http.StatusOK, "<html>Welcome</html>"), http.StatusInternalServerError, "appsec component responded without a decision: 200 OK"},
 		{"not appsec, json", respondWith(http.StatusOK, `{"status":"ok"}`), http.StatusInternalServerError, "appsec component responded without a decision: 200 OK"},
+		{"not appsec, empty", respondWith(http.StatusOK, ""), http.StatusInternalServerError, "appsec component responded without a decision: 200 OK"},
 		{"truncated response", truncated.URL, http.StatusServiceUnavailable, "failed reading appsec component response: 200 OK"},
 		{"unexpected status with invalid response", respondWith(http.StatusTeapot, "not json"), http.StatusInternalServerError, "appsec component returned unexpected status: 418 I'm a teapot"},
 		{"rate limited", respondWith(http.StatusTooManyRequests, ""), http.StatusServiceUnavailable, "appsec component returned unexpected status: 429 Too Many Requests"},
@@ -524,7 +529,6 @@ func Test_appsec_checkRequest_customStatus(t *testing.T) {
 		{"custom blocked code with captcha", respondWith(http.StatusNotAcceptable, `{"action":"captcha","http_status":401}`), "captcha", http.StatusUnauthorized},
 		{"custom passed code", respondWith(http.StatusAccepted, `{"action":"allow","http_status":200}`), "", 0},
 		{"custom passed code without body", respondWith(http.StatusNoContent, `{"action":"allow","http_status":200}`), "", 0},
-		{"allowed without body", respondWith(http.StatusOK, ""), "", 0},
 		{"custom blocked code 200", respondWith(http.StatusOK, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},
 		{"allow with unexpected status", respondWith(http.StatusTeapot, `{"action":"allow","http_status":200}`), "", 0},
 		{"custom blocked code 401", respondWith(http.StatusUnauthorized, `{"action":"ban","http_status":403}`), "ban", http.StatusForbidden},

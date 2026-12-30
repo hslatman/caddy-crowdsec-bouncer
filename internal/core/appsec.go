@@ -217,21 +217,21 @@ func (a *appsec) checkRequest(ctx context.Context, r *http.Request) error {
 		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: decision.Action, Duration: "", StatusCode: decision.StatusCode}
 	}
 
-	// a custom passed_http_code that can't have a body, such as 204
-	is2xx := resp.StatusCode >= 200 && resp.StatusCode < 300
-	if is2xx && empty {
+	if isEmptyPass(resp.StatusCode, empty) {
 		return nil
 	}
 
 	// Without a decision, the request wasn't checked.
 	a.metricsProvider.IncrementTotalAppSecErrors()
+	is2xx := resp.StatusCode >= 200 && resp.StatusCode < 300
 	switch {
 	case is2xx && err != nil:
 		// the decision may have been cut off
 		a.logger.Error("failed reading appsec component response", zap.Error(err), zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusServiceUnavailable, fmt.Errorf("failed reading appsec component response: %s", resp.Status))
 	case is2xx:
-		// such as a web page, which means appsec_url points somewhere else
+		// such as a web page or an empty 200, which means appsec_url points
+		// somewhere else
 		a.logger.Error("appsec component responded without a decision", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
 		return a.failOpenOrErr(http.StatusInternalServerError, fmt.Errorf("appsec component responded without a decision: %s", resp.Status))
 	case resp.StatusCode == http.StatusUnauthorized:
@@ -268,7 +268,7 @@ func (a *appsec) setAppSecHeaders(req *http.Request, ip, uri, host, verb, userAg
 // ping checks whether the AppSec component can be used, by having it check a
 // benign request, so that a wrong appsec_url or api_key shows up at startup
 // instead of on each request. It works if it responds with a decision, or with
-// an empty 2xx (a passed_http_code that can't have a body). A failure that may
+// an empty 204 (a passed_http_code that can't have a body). A failure that may
 // resolve by itself, such as an AppSec component that's still starting, is an
 // [unreachableError]. Unlike checkRequest, it doesn't update the AppSec
 // metrics, and the error it returns can contain the AppSec URL, as it's only
@@ -299,11 +299,11 @@ func (a *appsec) ping(ctx context.Context) error {
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// The AppSec component sends its decision with a 2xx, unless it's a
-		// passed_http_code that can't have a body, such as 204. Anything else,
-		// such as a web page, means appsec_url points somewhere else, and every
-		// request would fail, or be allowed without being checked with fail
-		// open enabled.
-		if empty {
+		// passed_http_code of 204, which can't have a body. Anything else, such
+		// as a web page or an empty 200, means appsec_url points somewhere else,
+		// and every request would fail, or be allowed without being checked with
+		// fail open enabled.
+		if isEmptyPass(resp.StatusCode, empty) {
 			return nil
 		}
 		return fmt.Errorf("appsec component responded without a decision: %s", resp.Status)
@@ -328,10 +328,19 @@ func clientWentAwayError() error {
 	return caddyhttp.Error(statusClientClosedRequest, fmt.Errorf("client went away during AppSec check: %w", context.Canceled))
 }
 
+// isEmptyPass reports whether a response without a body passes the request.
+// The AppSec component sends its decision with any status, except for a
+// passed_http_code of 204, which can't have a body, and for its own errors,
+// such as a 401 or 500. An empty 200 isn't from the AppSec component, but
+// such as from Caddy when no route handles the request.
+func isEmptyPass(statusCode int, empty bool) bool {
+	return empty && statusCode == http.StatusNoContent
+}
+
 // readAppSecResponse reads the decision the AppSec component sends in its
 // response body. ok reports whether the body holds one, and empty whether there
-// is no body, as for a passed_http_code that can't have one, such as 204. The
-// error is only for failing to read the body.
+// is no body, as for a passed_http_code of 204, which can't have one. The error
+// is only for failing to read the body.
 func readAppSecResponse(resp *http.Response) (decision appsecResponse, ok, empty bool, err error) {
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {

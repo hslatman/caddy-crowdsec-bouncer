@@ -188,7 +188,7 @@ func TestAppSecCheckedAtStartup(t *testing.T) {
 			r.Header.Get("X-Crowdsec-Appsec-User-Agent") == "caddy-cs-bouncer" {
 			checks.Add(1)
 		}
-		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
 	}))
 	t.Cleanup(appSec.Close)
 
